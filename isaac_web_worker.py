@@ -14,9 +14,24 @@ import math
 import os
 from pathlib import Path
 import signal
+import socket
 import time
 
 from isaaclab.app import AppLauncher
+
+
+def notify_service(message: str) -> None:
+    """Only acknowledge health from the rendering loop, never a timer thread."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+            notifier.sendto(message.encode(), address)
+    except OSError:
+        pass
 
 
 parser = argparse.ArgumentParser(description="Warm Isaac Lab web renderer")
@@ -1018,6 +1033,7 @@ try:
             # Keep playback usable, but explicitly yield most GPU time while a
             # training run is active. These are separate processes and no
             # trainer state, environment, or metric file is touched here.
+            notify_service("READY=1\nWATCHDOG=1")
             now = time.monotonic()
             frame_rate = args.training_max_fps if refresh_training_activity(now) else args.max_fps
             frame_period = 1.0 / max(1.0, frame_rate)
