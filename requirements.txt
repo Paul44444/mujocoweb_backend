@@ -19,3 +19,4 @@ gym
 joblib
 
 -e ./robohive
+anthropic==0.72.0  # last release for Python 3.8
