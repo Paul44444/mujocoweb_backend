@@ -28,8 +28,10 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CODE = Path(__file__).resolve().parent.parent
 JOB = Path(os.environ.get("JOB_DIRECTORY", "/job"))
+CODE = Path(os.environ.get("JOB_CODE_DIRECTORY", str(JOB / "code")))
+CODE_REPO = os.environ.get("JOB_CODE_REPO", "Paul44444/mujocoweb_backend")
+CODE_REF = os.environ.get("JOB_CODE_REF", "main")
 RUN = JOB / "run"
 LOG = RUN / "training.log"
 TOKEN = os.environ.get("JOB_TOKEN", "")
@@ -118,9 +120,38 @@ def sample_gpu() -> None:
         time.sleep(5)
 
 
+def fetch_code() -> None:
+    """Download the backend code as a GitHub tarball (the image needs no git)."""
+    if (CODE / "isaac_training_worker.py").is_file():
+        return
+    import io
+    import tarfile
+    url = f"https://codeload.github.com/{CODE_REPO}/tar.gz/{CODE_REF}"
+    with urllib.request.urlopen(url, timeout=300) as response:
+        data = response.read()
+    CODE.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        for member in archive.getmembers():
+            parts = member.name.split("/", 1)
+            if len(parts) < 2 or not parts[1] or member.issym() or member.islnk() or ".." in parts[1].split("/"):
+                continue
+            member.name = parts[1]
+            archive.extract(member, CODE)
+
+
 def supervise() -> None:
     global worker
     RUN.mkdir(parents=True, exist_ok=True)
+    try:
+        state["phase"] = "fetching_code"
+        fetch_code()
+    except Exception as exc:  # noqa: BLE001 - reported to the website
+        with LOG.open("ab") as log_file:
+            log_file.write(f"[agent] could not download the code: {type(exc).__name__}: {exc}\n".encode())
+        state.update(phase="failed", reason="setup", finished_at=time.time())
+        time.sleep(LINGER_SECONDS)
+        terminate_pod()
+        return
     (RUN / "config.json").write_text(json.dumps({"engine": "isaaclab", "name": os.environ.get("JOB_NAME", "Cloud training"), "user": "cloud"}), encoding="utf-8")
     environment = os.environ.copy()
     for secret in ("RUNPOD_API_KEY", "JOB_TOKEN"):
