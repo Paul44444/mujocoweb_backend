@@ -264,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     threading.Thread(target=sample_gpu, daemon=True).start()
     threading.Thread(target=supervise, daemon=True).start()
-    ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("JOB_PORT", "8000"))), Handler).serve_forever()
 
 
 if __name__ == "__main__":
