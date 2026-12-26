@@ -41,6 +41,7 @@ NUM_ENVS = int(os.environ.get("JOB_NUM_ENVS", "256"))
 SEED = int(os.environ.get("JOB_SEED", "123"))
 MAX_SECONDS = int(os.environ.get("JOB_MAX_SECONDS", "1200"))
 LINGER_SECONDS = int(os.environ.get("JOB_LINGER_SECONDS", "300"))
+UPLOAD_URL = os.environ.get("JOB_UPLOAD_URL", "")  # website endpoint that stores checkpoints permanently
 ISAACLAB_ROOT = os.environ.get("ISAACLAB_ROOT") or ("/workspace/isaaclab" if Path("/workspace/isaaclab").is_dir() else "/isaaclab")
 ISAACLAB_PYTHON = os.environ.get("ISAACLAB_PYTHON") or str(Path(ISAACLAB_ROOT) / "_isaac_sim" / "python.sh")
 
@@ -50,6 +51,9 @@ state = {"phase": "starting", "finished_at": None, "reason": None, "terminate_er
 worker: subprocess.Popen | None = None
 lock = threading.Lock()
 gpu_sample: dict = {}
+uploaded: set[str] = set()
+upload_state = {"error": None}
+upload_lock = threading.Lock()
 
 
 def read_json(path: Path, fallback):
@@ -118,6 +122,34 @@ def sample_gpu() -> None:
         except Exception:  # noqa: BLE001 - best effort only
             pass
         time.sleep(5)
+
+
+def upload_checkpoints(final: bool = False) -> None:
+    """Send every new, completely written checkpoint to the website, which keeps it after the pod is gone."""
+    if not UPLOAD_URL or not TOKEN:
+        return
+    with upload_lock:
+        for path in sorted((RUN / "checkpoints").glob("model_*.pt"), key=lambda p: p.stat().st_mtime):
+            if path.name in uploaded or (not final and time.time() - path.stat().st_mtime < 5):
+                continue
+            separator = "&" if "?" in UPLOAD_URL else "?"
+            request = urllib.request.Request(
+                f"{UPLOAD_URL}{separator}name={path.name}", data=path.read_bytes(), method="POST",
+                headers={"Content-Type": "application/octet-stream", "x-job-token": TOKEN, "User-Agent": "mujocoweb-job-agent"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    response.read()
+                uploaded.add(path.name)
+                upload_state["error"] = None
+            except Exception as exc:  # noqa: BLE001 - retried on the next pass, reported to the website
+                upload_state["error"] = f"{path.name}: {type(exc).__name__}: {exc}"[:300]
+
+
+def upload_loop() -> None:
+    while True:
+        time.sleep(15)
+        upload_checkpoints()
 
 
 def fetch_code() -> None:
@@ -191,6 +223,7 @@ def supervise() -> None:
         else:
             state["phase"] = final if final in {"completed", "failed", "stopped"} else "failed"
         state["finished_at"] = time.time()
+    upload_checkpoints(final=True)
     # Leave the result readable for a short while, then free the GPU.
     while time.time() < (state["finished_at"] or 0) + LINGER_SECONDS:
         time.sleep(5)
@@ -234,6 +267,8 @@ class Handler(BaseHTTPRequestHandler):
                 "gpu": gpu_sample,
                 "log_tail": log_tail(),
                 "self_terminate": bool(os.environ.get("RUNPOD_API_KEY")),
+                "uploaded": sorted(uploaded),
+                "upload_error": upload_state["error"],
             })
         if self.path.startswith("/checkpoints/"):
             name = self.path.rsplit("/", 1)[-1]
@@ -256,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=stop_worker, args=("cancelled",), daemon=True).start()
             return self._send(200, {"ok": True})
         if self.path == "/terminate":
-            threading.Thread(target=lambda: (stop_worker("cancelled"), terminate_pod()), daemon=True).start()
+            threading.Thread(target=lambda: (stop_worker("cancelled"), upload_checkpoints(final=True), terminate_pod()), daemon=True).start()
             return self._send(200, {"ok": True})
         return self._send(404, {"error": "not found"})
 
@@ -264,6 +299,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     threading.Thread(target=sample_gpu, daemon=True).start()
     threading.Thread(target=supervise, daemon=True).start()
+    threading.Thread(target=upload_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("JOB_PORT", "8000"))), Handler).serve_forever()
 
 
