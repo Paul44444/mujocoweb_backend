@@ -347,6 +347,16 @@ def get_repository_tree(
     return {"engine": engine, "roots": _repository_tree(engine)}
 
 
+@router.get("/task-files")
+def get_task_files(engine: str = "mujoco", task: str = "") -> dict:
+    """Files of the task loaded in the live simulation: own, shared and engine files."""
+    from editor_tasks import task_files
+    try:
+        return task_files(engine, task, REPOSITORIES)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.get("/auth")
 def authenticate_owner(authorization: Optional[str] = Header(default=None)) -> dict:
     _authorize(authorization)

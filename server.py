@@ -73,7 +73,7 @@ app.include_router(builder_router)
 app.include_router(training_router)
 PUBLIC_SCENE_PATH = re.compile(r"^/api/editor/users(?:/[^/]+/scenes(?:/[^/]+)?)?$")
 PUBLIC_EDITOR_READ_PATH = re.compile(
-    r"^/api/editor/(?:tree|logs|definitions|files/[^/].*)$"
+    r"^/api/editor/(?:tree|task-files|logs|definitions|files/[^/].*)$"
 )
 
 
