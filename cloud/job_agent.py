@@ -251,6 +251,9 @@ def run_training(run_id: str) -> None:
             spec["phase"] = "time_limit"
         else:
             spec["phase"] = final if final in {"completed", "failed", "stopped"} else "failed"
+            # Isaac can exit cleanly after a crash in the task setup: no iteration means it failed.
+            if spec["phase"] == "completed" and not read_json(directory / "metrics.json", {}).get("metrics"):
+                spec["phase"] = "failed"
         spec["finished_at"] = time.time()
         worker = None
     upload_checkpoints(run_id, final=True)
