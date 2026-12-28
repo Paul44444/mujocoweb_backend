@@ -191,9 +191,14 @@ def upload_checkpoints(run_id: str, final: bool = False) -> None:
         ready = sorted((path for path in (RUNS / run_id / "checkpoints").glob("model_*.pt")
                         if final or time.time() - path.stat().st_mtime >= 5), key=lambda path: number(path.name))
         spacing = runs[run_id]["iterations"] / 40
+        chosen, numbers = [], [number(name) for name in done]
         for path in ready[-1:] + ready[:-1]:  # the newest first: it matters most if the GPU goes away
-            if path.name in done or (path is not ready[-1] and any(abs(number(path.name) - number(name)) < spacing for name in done)):
+            if path.name in done or (path is not ready[-1] and any(abs(number(path.name) - other) < spacing for other in numbers)):
                 continue
+            chosen.append(path)
+            numbers.append(number(path.name))
+        for index, path in enumerate(chosen):
+            runs[run_id]["uploads_left"] = len(chosen) - index
             separator = "&" if "?" in UPLOAD_URL else "?"
             request = urllib.request.Request(
                 f"{UPLOAD_URL}{separator}run={urllib.parse.quote(run_id)}&name={path.name}", data=path.read_bytes(), method="POST",
@@ -206,6 +211,7 @@ def upload_checkpoints(run_id: str, final: bool = False) -> None:
                 upload_state["error"] = None
             except Exception as exc:  # noqa: BLE001 - retried on the next pass, reported to the website
                 upload_state["error"] = f"{path.name}: {type(exc).__name__}: {exc}"[:300]
+        runs[run_id]["uploads_left"] = 0
 
 
 def upload_loop() -> None:
@@ -444,7 +450,7 @@ class Handler(BaseHTTPRequestHandler):
                 "checkpoints": sorted(p.name for p in (directory / "checkpoints").glob("model_*.pt")),
                 "gpu": gpu_sample,
                 "log_tail": log_tail(directory / "training.log") if phase != "queued" else log_tail(AGENT_LOG, 20),
-                "uploaded": sorted(uploaded.get(run_id, set())),
+                "uploaded": sorted(uploaded.get(run_id, set())), "uploads_left": spec.get("uploads_left", 0),
                 "upload_error": upload_state["error"],
                 "session": self._session(),
             })
