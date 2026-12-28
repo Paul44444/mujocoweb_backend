@@ -18,7 +18,8 @@ source = source.replace(
     marker,
     marker + "\nimport isaac_vision_task  # register web vision environments"
     + "\nimport isaac_labware_task  # register web labware environments"
-    + "\nimport isaac_rack_insert_task  # register additional upright insertion task",
+    + "\nimport isaac_rack_insert_task  # register additional upright insertion task"
+    + (f"\nimport {os.environ['ISAAC_TASK_MODULE']}" if os.environ.get("ISAAC_TASK_MODULE") else ""),
     1,
 )
 training_marker = "    # dump the configuration into log-directory"

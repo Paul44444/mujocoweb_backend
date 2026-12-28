@@ -1,0 +1,31 @@
+{
+  "order": 120,
+  "title": "Cart-pole balance",
+  "name": "Cart-pole · quick training demo",
+  "detail": "Keep the pole upright by moving the cart",
+  "row": "Classic control · quick training",
+  "row_detail": "Learns in about a minute on the home GPU — for trying the training panel.",
+  "tags": [
+    "PPO",
+    "~1 min training"
+  ],
+  "module": "isaac_quick_cartpole_task",
+  "play_env": "Isaac-Quick-Cartpole-Play-v0",
+  "train_env": "Isaac-Quick-Cartpole-v0",
+  "experiment": "cartpole_quick",
+  "trainer": "isaac_quick_train.py",
+  "iterations": 60,
+  "envs": 2048,
+  "camera": {
+    "target": [
+      0,
+      0,
+      2.3
+    ],
+    "orbit": [
+      0,
+      6,
+      6.5
+    ]
+  }
+}

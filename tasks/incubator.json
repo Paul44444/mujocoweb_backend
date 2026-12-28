@@ -1,0 +1,25 @@
+{
+  "order": 90,
+  "title": "Rack → incubator",
+  "name": "Rack → Incubator",
+  "detail": "Tube into the incubator, door closes",
+  "based_on": "Five tubes + incubator",
+  "row": "Franka · Rack + incubator",
+  "tags": [
+    "IK"
+  ],
+  "module": "isaac_incubator_task",
+  "play_env": "Isaac-Franka-Tube-Incubator-Play-v0",
+  "camera": {
+    "target": [
+      0.48,
+      0.08,
+      0.2
+    ],
+    "orbit": [
+      -90,
+      16,
+      1.9
+    ]
+  }
+}

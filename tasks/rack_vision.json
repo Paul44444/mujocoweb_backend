@@ -1,0 +1,26 @@
+{
+  "order": 70,
+  "title": "Vision · Tube → rack",
+  "name": "Vision · Tube → Rack",
+  "detail": "RGB-D markers, no truth pose",
+  "based_on": "Upright tube → rack hole",
+  "row": "Franka · Labware bench",
+  "tags": [
+    "Vision",
+    "IK"
+  ],
+  "module": "isaac_rack_vision_task",
+  "play_env": "Isaac-Franka-Rack-Insert-Vision-Play-v0",
+  "camera": {
+    "target": [
+      0.51,
+      0,
+      0.18
+    ],
+    "orbit": [
+      55,
+      24,
+      1.45
+    ]
+  }
+}

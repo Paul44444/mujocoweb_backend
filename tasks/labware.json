@@ -1,0 +1,28 @@
+{
+  "order": 50,
+  "title": "Stage 2 · Place in rack",
+  "name": "Stage 2: Labware Placement",
+  "detail": "Lift and place into the rack",
+  "based_on": "Stage 1 · Lift test tube",
+  "row": "Franka · Labware bench",
+  "tags": [
+    "PPO"
+  ],
+  "module": "isaac_labware_task",
+  "play_env": "Isaac-Franka-Labware-Placement-Play-v0",
+  "train_env": "Isaac-Franka-Labware-Placement-v0",
+  "experiment": "franka_labware_placement",
+  "trainer": "isaac_vision_train.py",
+  "camera": {
+    "target": [
+      0.51,
+      0.04,
+      0.24
+    ],
+    "orbit": [
+      55,
+      24,
+      1.65
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "order": 20,
+  "title": "Cube Lift · Vision",
+  "name": "Vision-based Cube Lift",
+  "detail": "Stereo RGB pose estimate instead of state",
+  "based_on": "Cube Lift · State",
+  "row": "Franka · Cube table",
+  "tags": [
+    "Vision"
+  ],
+  "module": "isaac_vision_task",
+  "play_env": "Isaac-Lift-Cube-Franka-Vision-Play-v0",
+  "train_env": "Isaac-Lift-Cube-Franka-Vision-v0",
+  "experiment": "franka_lift_vision",
+  "trainer": "isaac_vision_train.py",
+  "envs": 128,
+  "camera": {
+    "target": [
+      0.45,
+      0,
+      0.45
+    ],
+    "orbit": [
+      62,
+      20,
+      2.15
+    ]
+  }
+}

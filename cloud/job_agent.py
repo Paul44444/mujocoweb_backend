@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -47,7 +48,8 @@ WARMUP = os.environ.get("JOB_WARMUP", "1") == "1"
 ISAACLAB_ROOT = os.environ.get("ISAACLAB_ROOT") or ("/workspace/isaaclab" if Path("/workspace/isaaclab").is_dir() else "/isaaclab")
 ISAACLAB_PYTHON = os.environ.get("ISAACLAB_PYTHON") or str(Path(ISAACLAB_ROOT) / "_isaac_sim" / "python.sh")
 RUN_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-TASKS = {"state", "vision", "labware_lift", "labware", "rack_insert", "cartpole"}
+TASK_ID = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
+MAX_BODY = 6_000_000  # a run may bring the new files of its task
 
 started_at = time.time()
 lock = threading.Lock()
@@ -202,9 +204,9 @@ def child_environment() -> dict:
     return environment
 
 
-def worker_command(directory: Path, task: str, iterations: int, num_envs: int, seed: int) -> list[str]:
+def worker_command(directory: Path, task: str, iterations: int, num_envs: int, seed: int, code: Path = CODE) -> list[str]:
     return [
-        sys.executable, "-u", str(CODE / "isaac_training_worker.py"),
+        sys.executable, "-u", str(code / "isaac_training_worker.py"),
         "--run-directory", str(directory),
         "--iterations", str(iterations),
         "--num-envs", str(num_envs),
@@ -224,18 +226,36 @@ def warm_up() -> None:
     note(f"warm-up finished with exit code {process.returncode}")
 
 
+def private_code(directory: Path, files: dict) -> Path:
+    """A copy of the code with this run's own files on top, so runs never change each other's code."""
+    code = directory / "code"
+    shutil.copytree(CODE, code, copy_function=os.link, dirs_exist_ok=True)
+    sys.path.insert(0, str(CODE))
+    import task_catalog
+    task_catalog.unpack(files, code)
+    return code
+
+
 def run_training(run_id: str) -> None:
     global worker
     spec = runs[run_id]
     directory = RUNS / run_id
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "config.json").write_text(json.dumps({"engine": "isaaclab", "name": spec["name"], "user": "cloud"}), encoding="utf-8")
+    code = CODE
+    if spec.get("files"):
+        try:
+            code = private_code(directory, spec.pop("files"))
+        except Exception as error:  # noqa: BLE001 - report it as this run's failure, keep the session alive
+            note(f"run {run_id}: could not install its files: {error}")
+            spec.update(phase="failed", reason="task files could not be installed", finished_at=time.time())
+            return
     deadline = time.time() + spec["max_seconds"]
     with (directory / "training.log").open("ab", buffering=0) as log_file:
-        command = worker_command(directory, spec["task"], spec["iterations"], spec["num_envs"], spec["seed"])
+        command = worker_command(directory, spec["task"], spec["iterations"], spec["num_envs"], spec["seed"], code)
         log_file.write(f"[agent] {time.strftime('%H:%M:%S')} starting: {' '.join(command)}\n".encode())
         with lock:
-            worker = subprocess.Popen(command, cwd=str(CODE), env=child_environment(), stdin=subprocess.DEVNULL,
+            worker = subprocess.Popen(command, cwd=str(code), env=child_environment(), stdin=subprocess.DEVNULL,
                                       stdout=log_file, stderr=subprocess.STDOUT)
             spec.update(phase="training", started_at=time.time(), deadline=deadline)
         while worker.poll() is None:
@@ -404,17 +424,18 @@ class Handler(BaseHTTPRequestHandler):
             session["last_activity"] = max(session["last_activity"], time.time())
             return self._send(200, self._session())
         if path == "/run":
-            length = min(int(self.headers.get("Content-Length") or 0), 10000)
+            length = min(int(self.headers.get("Content-Length") or 0), MAX_BODY)
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")
                 run_id = str(body["id"])
                 spec = {
                     "task": str(body["task"]), "iterations": int(body["iterations"]), "num_envs": int(body["num_envs"]),
                     "seed": int(body.get("seed", 1)), "max_seconds": int(body["max_seconds"]), "name": str(body.get("name", "Cloud training"))[:80],
+                    "files": {str(name): str(data) for name, data in (body.get("files") or {}).items()},
                 }
-            except (KeyError, TypeError, ValueError):
+            except (AttributeError, KeyError, TypeError, ValueError):
                 return self._send(400, {"error": "bad run"})
-            if not RUN_ID.match(run_id) or spec["task"] not in TASKS or not (1 <= spec["iterations"] <= 5000) \
+            if not RUN_ID.match(run_id) or not TASK_ID.match(spec["task"]) or not (1 <= spec["iterations"] <= 5000) \
                     or not (1 <= spec["num_envs"] <= 4096) or not (60 <= spec["max_seconds"] <= 6 * 3600):
                 return self._send(400, {"error": "bad run"})
             with lock:

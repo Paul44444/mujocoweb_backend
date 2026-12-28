@@ -1,0 +1,27 @@
+{
+  "order": 10,
+  "title": "Cube Lift · State",
+  "name": "State-based Cube Lift",
+  "detail": "PPO policy with exact object state",
+  "row": "Franka · Cube table",
+  "row_detail": "Franka arm lifting a cube on a plain table.",
+  "tags": [
+    "PPO"
+  ],
+  "play_env": "Isaac-Lift-Cube-Franka-Play-v0",
+  "train_env": "Isaac-Lift-Cube-Franka-v0",
+  "experiment": "franka_lift",
+  "trainer": "official",
+  "camera": {
+    "target": [
+      0.45,
+      0,
+      0.45
+    ],
+    "orbit": [
+      62,
+      20,
+      2.15
+    ]
+  }
+}

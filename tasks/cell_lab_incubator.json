@@ -1,0 +1,26 @@
+{
+  "order": 110,
+  "title": "Tube → incubator",
+  "name": "Cell culture lab · Tube → Incubator",
+  "detail": "Rack tube into the two-door incubator",
+  "based_on": "Cube lift in the lab",
+  "row": "Cell culture laboratory",
+  "seconds": 15,
+  "tags": [
+    "IK"
+  ],
+  "module": "isaac_cell_lab_incubator_task",
+  "play_env": "Isaac-Franka-Cell-Lab-Incubator-Play-v0",
+  "camera": {
+    "target": [
+      0.28,
+      0.2,
+      0.26
+    ],
+    "orbit": [
+      -110,
+      18,
+      2.8
+    ]
+  }
+}

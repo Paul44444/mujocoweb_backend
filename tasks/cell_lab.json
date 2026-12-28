@@ -1,0 +1,26 @@
+{
+  "order": 100,
+  "title": "Cube lift in the lab",
+  "name": "Cell culture laboratory",
+  "detail": "Physical-contact IK cube lift",
+  "row": "Cell culture laboratory",
+  "row_detail": "Full laboratory with furniture and equipment.",
+  "seconds": 15,
+  "tags": [
+    "IK"
+  ],
+  "module": "isaac_cell_lab_task",
+  "play_env": "Isaac-Franka-Cell-Lab-Play-v0",
+  "camera": {
+    "target": [
+      0,
+      1,
+      0.4
+    ],
+    "orbit": [
+      -65,
+      20,
+      7
+    ]
+  }
+}

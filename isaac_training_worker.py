@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 
@@ -25,24 +26,10 @@ ISAACLAB_PYTHON = Path(
     os.environ.get("ISAACLAB_PYTHON", "/home/paul/miniconda3/envs/env_isaaclab1/bin/python")
 )
 TRAIN_SCRIPT = ISAACLAB_ROOT / "scripts" / "reinforcement_learning" / "rsl_rl" / "train.py"
-VISION_TRAIN_SCRIPT = ROOT / "isaac_vision_train.py"
-QUICK_TRAIN_SCRIPT = ROOT / "isaac_quick_train.py"
-TASKS = {
-    "state": "Isaac-Lift-Cube-Franka-v0",
-    "vision": "Isaac-Lift-Cube-Franka-Vision-v0",
-    "labware_lift": "Isaac-Franka-Test-Tube-Lift-v0",
-    "labware": "Isaac-Franka-Labware-Placement-v0",
-    "rack_insert": "Isaac-Franka-Upright-Tube-Rack-Insert-v0",
-    "cartpole": "Isaac-Quick-Cartpole-v0",
-}
-EXPERIMENTS = {
-    "state": "franka_lift",
-    "vision": "franka_lift_vision",
-    "labware_lift": "franka_test_tube_lift",
-    "labware": "franka_labware_placement",
-    "rack_insert": "franka_upright_tube_rack_insert",
-    "cartpole": "cartpole_quick",
-}
+DEMO_TRAIN_SCRIPT = ROOT / "isaac_vision_train.py"
+sys.path.insert(0, str(ROOT))
+import task_catalog  # noqa: E402  (the one list of tasks)
+
 # This installed Isaac Lab release parses ``--experiment_name`` but keeps the
 # task's registered experiment name. Keep discovery aligned with that output.
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -101,16 +88,19 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, required=True)
     parser.add_argument("--num-envs", type=int, choices=(16, 32, 64, 128, 256, 512, 1024, 2048, 4096), required=True)
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--isaac-task", choices=("state", "vision", "labware_lift", "labware", "rack_insert", "cartpole"), default="state")
+    parser.add_argument("--isaac-task", default="state")
     parser.add_argument("--resume-checkpoint")
     parser.add_argument("--resume-checkpoint-id")
     parser.add_argument("--demo-path", action="append", default=[])
     parser.add_argument("--bc-epochs", type=int, default=200)
     args = parser.parse_args()
-    task = TASKS[args.isaac_task]
-    experiment = EXPERIMENTS[args.isaac_task]
-    train_script = (QUICK_TRAIN_SCRIPT if args.isaac_task == "cartpole"
-                    else VISION_TRAIN_SCRIPT if args.demo_path or args.isaac_task in {"vision", "labware_lift", "labware", "rack_insert"} else TRAIN_SCRIPT)
+    entry = task_catalog.get(args.isaac_task)
+    if entry is None or not entry["trainable"]:
+        parser.error(f"{args.isaac_task} is not a trainable task")
+    task = entry["train_env"]
+    experiment = entry["experiment"]
+    trainer = entry.get("trainer", "isaac_task_train.py")
+    train_script = DEMO_TRAIN_SCRIPT if args.demo_path else TRAIN_SCRIPT if trainer == "official" else ROOT / trainer
 
     run_directory = Path(args.run_directory).resolve()
     run_directory.mkdir(parents=True, exist_ok=True)
@@ -213,6 +203,8 @@ def main() -> None:
                 "--checkpoint", f"^{re.escape(staged_checkpoint.name)}$",
             ])
         environment = os.environ.copy()
+        environment["ISAAC_TASK_KEY"] = args.isaac_task
+        environment["ISAAC_TASK_MODULE"] = entry.get("module") or ""
         environment["PYTHONPATH"] = f"{ROOT}:{environment.get('PYTHONPATH', '')}"
         environment["PYTHONUNBUFFERED"] = "1"
         if args.resume_checkpoint:

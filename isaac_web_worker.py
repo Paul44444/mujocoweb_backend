@@ -9,6 +9,7 @@ environment and relay either engine through the same browser WebSocket.
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
 import os
@@ -45,9 +46,10 @@ parser.add_argument("--jpeg-quality", type=int, default=86)
 parser.add_argument("--max-fps", type=float, default=20.0)
 parser.add_argument("--training-max-fps", type=float, default=12.0)
 parser.add_argument("--desktop", action="store_true", help="Open Isaac Sim as a local desktop window")
-parser.add_argument("--task-mode", choices=("state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"))
+parser.add_argument("--task-mode")
 parser.add_argument("--selection-directory")
-TASK_MODES = ("state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import task_catalog  # noqa: E402  (the one list of tasks)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -98,7 +100,7 @@ task_mode = args.task_mode or "state"
 if args.task_mode is None:
     try:
         selected_task = json.loads(task_selection_path.read_text(encoding="utf-8"))
-        if selected_task.get("task") in {"vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"}:
+        if task_catalog.get(str(selected_task.get("task"))):
             task_mode = selected_task["task"]
     except (OSError, ValueError, TypeError):
         pass
@@ -134,6 +136,53 @@ def playback_mode(actor):
     return "reference_controller" if getattr(actor, "web_reference_control", False) else ("trained_policy" if actor else "scripted_preview")
 
 
+def observation_normalizer(model_state):
+    """Mean and scale of a policy trained with observation normalization, else None."""
+    for prefix in ("actor_obs_normalizer.", "obs_normalizer."):
+        if prefix + "_mean" in model_state:
+            return model_state[prefix + "_mean"].cpu(), model_state[prefix + "_std"].cpu() + 1.0e-2
+    return None
+
+
+def elu_layers(model_state):
+    keys = sorted((key for key in model_state if key.startswith("actor.") and key.endswith(".weight")),
+                  key=lambda key: int(key.split(".")[1]))
+    layers = []
+    for index, key in enumerate(keys):
+        layer = torch.nn.Linear(model_state[key].shape[1], model_state[key].shape[0])
+        layer.weight.data.copy_(model_state[key].cpu())
+        layer.bias.data.copy_(model_state[key[:-len("weight")] + "bias"].cpu())
+        layers.extend([layer] if index == len(keys) - 1 else [layer, torch.nn.ELU()])
+    return torch.nn.Sequential(*layers)
+
+
+class RecurrentActor(torch.nn.Module):
+    """Playback of an RSL-RL policy with an LSTM or GRU in front of its layers."""
+
+    web_demo_control = False
+
+    def __init__(self, model_state):
+        super().__init__()
+        weights = {key[len("memory_a.rnn."):]: value.cpu() for key, value in model_state.items() if key.startswith("memory_a.rnn.")}
+        first = weights["weight_ih_l0"]
+        hidden = weights["weight_hh_l0"].shape[1]
+        kind = {4: torch.nn.LSTM, 3: torch.nn.GRU}[first.shape[0] // hidden]
+        self.rnn = kind(first.shape[1], hidden, num_layers=sum(key.startswith("weight_ih_l") for key in weights))
+        self.rnn.load_state_dict(weights)
+        self.layers = elu_layers(model_state)
+        self.normalizer = observation_normalizer(model_state)
+        self.memory = None
+
+    def reset(self):
+        self.memory = None
+
+    def forward(self, observations):
+        if self.normalizer:
+            observations = (observations - self.normalizer[0]) / self.normalizer[1]
+        output, self.memory = self.rnn(observations.unsqueeze(0), self.memory)
+        return self.layers(output.squeeze(0))
+
+
 def load_actor(checkpoint: Path) -> torch.nn.Module:
     """Load only the compact playback actor, avoiding the training-time RSL wrapper."""
     if checkpoint.suffix == ".json":
@@ -157,6 +206,8 @@ def load_actor(checkpoint: Path) -> torch.nn.Module:
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     model_state = payload["model_state_dict"]
     actor_state = {key.removeprefix("actor."): value.cpu() for key, value in model_state.items() if key.startswith("actor.")}
+    if any(key.startswith("memory_a.") for key in model_state):
+        return RecurrentActor(model_state).eval()
     linear_keys = sorted(
         (key for key in actor_state if key.endswith(".weight")),
         key=lambda key: int(key.split(".", 1)[0]),
@@ -169,6 +220,9 @@ def load_actor(checkpoint: Path) -> torch.nn.Module:
             layers.append(torch.nn.ELU())
     actor = torch.nn.Sequential(*layers)
     actor.load_state_dict(actor_state)
+    normalizer = observation_normalizer(model_state)
+    if normalizer:
+        actor.register_forward_pre_hook(lambda module, inputs: ((inputs[0] - normalizer[0]) / normalizer[1],))
     actor.web_demo_control = bool((payload.get("infos") or {}).get("demo_control", False))
     if (payload.get("infos") or {}).get("demo_duration"):
         duration = float(payload["infos"]["demo_duration"])
@@ -235,6 +289,14 @@ try:
         elif task_mode == "cartpole":
             import isaac_quick_cartpole_task  # noqa: F401
             effective_task = "Isaac-Quick-Cartpole-Play-v0"
+        elif task_mode != "state":
+            # Any other task of the catalog needs no code here.
+            entry = task_catalog.get(task_mode)
+            if entry is None:
+                raise RuntimeError(f"Task {task_mode} is no longer in the catalog")
+            if entry.get("module"):
+                importlib.import_module(entry["module"])
+            effective_task = entry["play_env"]
         else:
             effective_task = "Isaac-Lift-Cube-Franka-Play-v0" if checkpoint_id else args.task
         env_cfg = parse_env_cfg(effective_task, device=args.device, num_envs=1)
@@ -287,21 +349,7 @@ try:
         # Keep camera framing independent per environment.  In particular, the
         # long-standing cube preset stays byte-for-byte unchanged while labware is
         # framed closer and lower around the tube/rack workspace.
-        camera_presets = {
-            "state": {"target": (0.45, 0.0, 0.45), "orbit": (62.0, 20.0, 2.15)},
-            "vision": {"target": (0.45, 0.0, 0.45), "orbit": (62.0, 20.0, 2.15)},
-            "labware_lift": {"target": (0.51, 0.04, 0.24), "orbit": (55.0, 24.0, 1.65)},
-            "graspgen": {"target": (0.48, -0.10, 0.24), "orbit": (55.0, 24.0, 1.65)},
-            "labware": {"target": (0.51, 0.04, 0.24), "orbit": (55.0, 24.0, 1.65)},
-            "rack_insert": {"target": (0.51, 0.00, 0.18), "orbit": (55.0, 24.0, 1.45)},
-            "rack_vision": {"target": (0.51, 0.00, 0.18), "orbit": (55.0, 24.0, 1.45)},
-            "rack_five": {"target": (0.50, 0.28, 0.25), "orbit": (-55.0, 28.0, 1.65)},
-            "incubator": {"target": (0.48, 0.08, 0.20), "orbit": (-90.0, 16.0, 1.90)},
-            "cell_lab": {"target": (0.0, 1.0, 0.40), "orbit": (-65.0, 20.0, 7.0)},
-            "cell_lab_incubator": {"target": (.28, .20, .26), "orbit": (-110.0, 18.0, 2.8)},
-            "cartpole": {"target": (0.0, 0.0, 2.3), "orbit": (0.0, 6.0, 6.5)},
-        }
-        camera_preset = camera_presets.get(task_mode, camera_presets["state"])
+        camera_preset = (task_catalog.get(task_mode) or {}).get("camera") or {"target": (0.45, 0.0, 0.45), "orbit": (62.0, 20.0, 2.15)}
         default_camera_target = torch.tensor(
             [camera_preset["target"]], dtype=torch.float32, device=env.unwrapped.device
         )
@@ -712,7 +760,7 @@ try:
                         door.set_joint_position_target(torch.full((1, 1), -math.radians(110.) if command.get("open") is True else 0., device=env.unwrapped.device))
                         print("Incubator door opening" if command.get("open") is True else "Incubator door closing", flush=True)
                     elif command_type == "task_switch":
-                        if command.get("task") not in TASK_MODES:
+                        if task_catalog.get(str(command.get("task"))) is None:
                             raise ValueError(f"Unknown task {command.get('task')!r}")
                         if command["task"] != task_mode:
                             pending_task = command["task"]
@@ -982,7 +1030,7 @@ try:
                     else:
                         phase = step * 0.018
                         actions = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
-                        if is_franka:
+                        if is_franka and actions.shape[1] == 8:
                             actions[:, 0] = 0.22 * math.sin(phase)
                             actions[:, 1] = 0.16 * math.sin(phase * 0.73 + 0.8)
                             actions[:, 3] = 0.18 * math.sin(phase * 0.51)

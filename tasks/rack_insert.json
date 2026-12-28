@@ -1,0 +1,28 @@
+{
+  "order": 60,
+  "title": "Upright tube → rack hole",
+  "name": "Upright Tube → Rack Hole",
+  "detail": "Exact rack mesh with real holes",
+  "row": "Franka · Labware bench",
+  "tags": [
+    "IK",
+    "PPO"
+  ],
+  "module": "isaac_rack_insert_task",
+  "play_env": "Isaac-Franka-Upright-Tube-Rack-Insert-Play-v0",
+  "train_env": "Isaac-Franka-Upright-Tube-Rack-Insert-v0",
+  "experiment": "franka_upright_tube_rack_insert",
+  "trainer": "isaac_vision_train.py",
+  "camera": {
+    "target": [
+      0.51,
+      0,
+      0.18
+    ],
+    "orbit": [
+      55,
+      24,
+      1.45
+    ]
+  }
+}

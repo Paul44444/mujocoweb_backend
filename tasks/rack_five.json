@@ -1,0 +1,25 @@
+{
+  "order": 80,
+  "title": "Five tubes + incubator",
+  "name": "Five Tubes + Incubator",
+  "detail": "Scene preview with physical door",
+  "row": "Franka · Rack + incubator",
+  "row_detail": "Five-tube rack next to an articulated CO₂ incubator.",
+  "tags": [
+    "Preview"
+  ],
+  "module": "isaac_rack_five_task",
+  "play_env": "Isaac-Franka-Five-Tube-Rack-Play-v0",
+  "camera": {
+    "target": [
+      0.5,
+      0.28,
+      0.25
+    ],
+    "orbit": [
+      -55,
+      28,
+      1.65
+    ]
+  }
+}

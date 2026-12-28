@@ -1,0 +1,25 @@
+{
+  "order": 40,
+  "title": "GraspGenX tube pick",
+  "name": "GraspGenX · Pretrained Tube Pick",
+  "detail": "Pretrained grasp generator + IK",
+  "based_on": "Stage 1 · Lift test tube",
+  "row": "Franka · Labware bench",
+  "tags": [
+    "Pretrained"
+  ],
+  "module": "isaac_graspgen_task",
+  "play_env": "Isaac-Franka-GraspGenX-Tube-Pick-Play-v0",
+  "camera": {
+    "target": [
+      0.48,
+      -0.1,
+      0.24
+    ],
+    "orbit": [
+      55,
+      24,
+      1.65
+    ]
+  }
+}

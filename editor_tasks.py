@@ -14,6 +14,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import task_catalog
+
 ROOT = Path(__file__).resolve().parent
 ROBOHIVE = Path("/home/paul/robohive")
 HANDS = "robohive/envs/hands"
@@ -76,6 +78,16 @@ MUJOCO_ENGINE = ["dapg:server.py", "dapg:muj1.py"]
 IMPORT = re.compile(r"^\s*(?:from|import)\s+(isaac_[a-z0-9_]+)", re.MULTILINE)
 
 
+def _entries() -> Dict[str, List[str]]:
+    """Entry files of every task: the hand-picked ones above, the catalog for all others."""
+    result = dict(ISAAC_ENTRIES)
+    for task, entry in task_catalog.catalog().items():
+        files = [name for name in (f"{entry['module']}.py" if entry.get("module") else None, entry.get("manifest")) if name]
+        result.setdefault(task, [f"isaac-web:{name}" for name in files])
+        TASK_NAMES.setdefault(task, entry["title"])
+    return result
+
+
 def _path(file_id: str, roots: Dict[str, Path]) -> Optional[Path]:
     root_id, _, relative = file_id.partition(":")
     root = roots.get(root_id)
@@ -88,7 +100,7 @@ def _isaac_closure(stamp: Tuple[float, ...]) -> Dict[str, List[str]]:
     """task -> all isaac-web files it uses (entries plus transitive isaac_* imports)."""
     del stamp  # only part of the cache key: changes when any isaac_* file changes
     result: Dict[str, List[str]] = {}
-    for task, entries in ISAAC_ENTRIES.items():
+    for task, entries in _entries().items():
         seen: List[str] = []
         queue = list(entries)
         while queue:
@@ -114,7 +126,7 @@ def _isaac_closure(stamp: Tuple[float, ...]) -> Dict[str, List[str]]:
 
 def task_files(engine: str, task: str, roots: Dict[str, Path]) -> dict:
     if engine == "isaaclab":
-        stamp = tuple(p.stat().st_mtime for p in sorted(ROOT.glob("isaac_*.py")))
+        stamp = tuple(p.stat().st_mtime for p in sorted([*ROOT.glob("isaac_*.py"), *ROOT.glob("tasks/*.json")]))
         closure = _isaac_closure(stamp)
         engine_files = ISAAC_ENGINE
     elif engine == "mujoco":

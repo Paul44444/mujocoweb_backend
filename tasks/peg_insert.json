@@ -1,0 +1,17 @@
+{
+  "order": 65,
+  "title": "Peg → hole",
+  "name": "Franka Peg Insertion",
+  "detail": "NVIDIA Factory: 8 mm peg into an 8 mm hole",
+  "row": "Franka · Assembly",
+  "row_detail": "Contact-rich insertion from NVIDIA's Factory environments.",
+  "tags": ["PPO", "LSTM"],
+  "module": "isaac_peg_insert_task",
+  "play_env": "Isaac-Franka-Peg-Insert-Play-v0",
+  "train_env": "Isaac-Franka-Peg-Insert-v0",
+  "experiment": "franka_peg_insert",
+  "synchronized_episodes": true,
+  "iterations": 200,
+  "envs": 128,
+  "camera": {"target": [0.6, 0.0, 0.1], "orbit": [55.0, 24.0, 1.2]}
+}

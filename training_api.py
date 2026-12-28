@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -15,7 +17,10 @@ from typing import Dict, List, Literal, Optional
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+from typing_extensions import Annotated
+
+import task_catalog
 
 
 ROOT = Path(__file__).resolve().parent
@@ -40,6 +45,18 @@ router = APIRouter(prefix="/api/training", tags=["training"])
 manager_lock = threading.Lock()
 
 
+
+
+def _known_task(value: str) -> str:
+    if task_catalog.get(value) is None:
+        raise ValueError("unknown Isaac Lab task")
+    return value
+
+
+# A task id from the catalog (tasks/*.json or isaac_*_task.py), checked on every request.
+IsaacTaskId = Annotated[str, AfterValidator(_known_task)]
+
+
 class StartTrainingRequest(BaseModel):
     engine: Literal["mujoco", "isaaclab"] = "mujoco"
     user: str = Field(default="Guest", min_length=1, max_length=32)
@@ -50,13 +67,13 @@ class StartTrainingRequest(BaseModel):
     seed: int = Field(default=123, ge=0, le=2_147_483_647)
     num_envs: Literal[16, 32, 64, 128, 256, 512, 1024, 2048, 4096] = 256
     resume_checkpoint: Optional[str] = Field(default=None, max_length=160)
-    isaac_task: Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"] = "state"
+    isaac_task: IsaacTaskId = "state"
     demo_ids: List[str] = Field(default_factory=list, max_length=8)
     bc_epochs: int = Field(default=200, ge=1, le=2000)
 
 
 class SelectIsaacTaskRequest(BaseModel):
-    task: Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"]
+    task: IsaacTaskId
 
 
 class SelectCheckpointRequest(BaseModel):
@@ -130,6 +147,11 @@ def _run_display_name(run_directory: Path, config: Dict[str, object]) -> str:
     return legacy_match.group(1) if legacy_match else run_directory.name
 
 
+def _checkpoint_fits(run_task: str, task: str) -> bool:
+    """Whether a policy trained on run_task can also drive task (same observations)."""
+    return run_task == task or (task, run_task) in {("vision", "state"), ("labware", "labware_lift")}
+
+
 def _checkpoint_payloads(isaac_task: Optional[str] = None) -> List[Dict[str, object]]:
     checkpoints = []
     lab_incubator = ROOT / "assets" / "cell_lab_incubator_reference.json"
@@ -185,15 +207,7 @@ def _checkpoint_payloads(isaac_task: Optional[str] = None) -> List[Dict[str, obj
         if not run_directory.is_dir() or config.get("engine") != "isaaclab":
             continue
         run_task = str(config.get("isaac_task") or "state")
-        if isaac_task == "rack_insert" and run_task != "rack_insert":
-            continue
-        if isaac_task == "state" and run_task != "state":
-            continue
-        if isaac_task == "vision" and run_task not in {"state", "vision"}:
-            continue
-        if isaac_task == "labware_lift" and run_task != "labware_lift":
-            continue
-        if isaac_task == "labware" and run_task not in {"labware_lift", "labware"}:
+        if isaac_task and not _checkpoint_fits(run_task, isaac_task):
             continue
         for path in sorted(
             (run_directory / "checkpoints").glob("model_*.pt"),
@@ -314,7 +328,7 @@ def _active_run() -> Dict[str, object] | None:
 @router.get("/runs")
 def list_training_runs(
     engine: Optional[Literal["mujoco", "isaaclab"]] = Query(default=None),
-    isaac_task: Optional[Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"]] = Query(default=None),
+    isaac_task: Optional[IsaacTaskId] = Query(default=None),
 ) -> Dict[str, object]:
     RUNS_DIRECTORY.mkdir(parents=True, exist_ok=True)
     runs = [_run_payload(path) for path in sorted(RUNS_DIRECTORY.iterdir(), reverse=True) if path.is_dir()]
@@ -338,10 +352,44 @@ def get_training_run(run_id: str) -> Dict[str, object]:
 
 @router.get("/checkpoints")
 def list_checkpoints(
-    isaac_task: Optional[Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"]] = Query(default=None),
+    isaac_task: Optional[IsaacTaskId] = Query(default=None),
 ) -> Dict[str, object]:
     selected = _read_json(ISAAC_POLICY_SELECTION, {}).get("id")
     return {"checkpoints": _checkpoint_payloads(isaac_task), "selected": selected}
+
+
+@router.get("/tasks")
+def list_tasks() -> Dict[str, object]:
+    """Every Isaac Lab task on this PC; the website builds all its task lists from this."""
+    return {"tasks": task_catalog.public()}
+
+
+def _bundle_secret() -> Optional[bytes]:
+    """Signing key shared with the website's GPU broker, derived from the RunPod key both hold."""
+    try:
+        lines = (Path.home() / ".config/mujocoweb/gpu.env").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        name, _, value = line.strip().partition("=")
+        if name.replace("export ", "").strip() == "RUNPOD_API_KEY" and value:
+            return hmac.new(value.strip().strip("'\"").encode("utf-8"), b"mujocoweb-task-bundle", hashlib.sha256).digest()
+    return None
+
+
+@router.get("/tasks/{task}/bundle")
+def get_task_bundle(task: str) -> Dict[str, object]:
+    """Signed new or changed files of a task for a rented GPU; null if the published code has them all."""
+    entry = task_catalog.get(task)
+    if entry is None or not entry["trainable"]:
+        raise HTTPException(status_code=404, detail="Unknown or untrainable task.")
+    secret = _bundle_secret()
+    if secret is None:
+        raise HTTPException(status_code=503, detail="No RunPod key on this PC.")
+    try:
+        return {"bundle": task_catalog.bundle(task, secret)}
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
 
 
 @router.get("/isaac-task")
@@ -580,14 +628,8 @@ def select_checkpoint(request: SelectCheckpointRequest, background_tasks: Backgr
 @router.post("/start")
 def start_training(request: StartTrainingRequest) -> Dict[str, object]:
     with manager_lock:
-        if request.engine == "isaaclab" and request.isaac_task in {"rack_five", "incubator", "cell_lab", "cell_lab_incubator"}:
-            raise HTTPException(status_code=422, detail="This scene/reference is playback-only; no PPO learning objective is configured yet.")
-        if request.engine == "isaaclab" and request.isaac_task in {"graspgen", "rack_vision"}:
-            raise HTTPException(status_code=422, detail="This reference controller is playback-only, not a PPO actor. Select the original lift or upright insertion task for training.")
-        if request.engine == "isaaclab" and request.num_envs > 512 and request.isaac_task != "cartpole":
-            raise HTTPException(status_code=422, detail="More than 512 parallel environments are only allowed for the quick cart-pole task.")
-        if request.engine == "isaaclab" and request.isaac_task == "cartpole" and request.iterations > 500:
-            raise HTTPException(status_code=422, detail="Cart-pole training is limited to 500 iterations.")
+        if request.engine == "isaaclab" and not task_catalog.catalog()[request.isaac_task]["trainable"]:
+            raise HTTPException(status_code=422, detail="This task has no learning objective (scene or reference controller), so there is nothing to train.")
         if request.engine == "mujoco" and request.iterations > 25:
             raise HTTPException(status_code=422, detail="MuJoCo web training is limited to 25 iterations per run.")
         user = re.sub(r"[^A-Za-z0-9_-]", "-", request.user).strip("-")[:32] or "Guest"

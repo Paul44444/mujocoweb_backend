@@ -1,0 +1,28 @@
+{
+  "order": 30,
+  "title": "Stage 1 · Lift test tube",
+  "name": "Test Tube Lift",
+  "detail": "Reach, grasp and raise",
+  "row": "Franka · Labware bench",
+  "row_detail": "Test tube and twelve-hole rack on the lab table.",
+  "tags": [
+    "PPO"
+  ],
+  "module": "isaac_labware_task",
+  "play_env": "Isaac-Franka-Test-Tube-Lift-Play-v0",
+  "train_env": "Isaac-Franka-Test-Tube-Lift-v0",
+  "experiment": "franka_test_tube_lift",
+  "trainer": "isaac_vision_train.py",
+  "camera": {
+    "target": [
+      0.51,
+      0.04,
+      0.24
+    ],
+    "orbit": [
+      55,
+      24,
+      1.65
+    ]
+  }
+}
