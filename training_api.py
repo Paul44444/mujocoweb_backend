@@ -13,6 +13,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Dict, List, Literal, Optional
 import uuid
 
@@ -40,6 +43,13 @@ ISAAC_DESKTOP_STATUS = ISAAC_DESKTOP_DIRECTORY / "launcher-status.json"
 ISAACLAB_PYTHON = Path(os.environ.get("ISAACLAB_PYTHON", "/home/paul/miniconda3/envs/env_isaaclab1/bin/python"))
 ISAAC_WEB_WORKER = ROOT / "isaac_web_worker.py"
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
+# Checkpoints of rented GPUs are only ever fetched from the website's own storage.
+WEBSITE_GPU_API = "https://mujocoweb.vercel.app/api/gpu"
+CLOUD_JOB_PATTERN = re.compile(r"^[a-z0-9]{6,24}(?:-[0-9a-f]{6})?$")
+CLOUD_CHECKPOINT_PATTERN = re.compile(r"^model_\d+\.pt$")
+CLOUD_PREFIX = "cloud-"
+MAX_CLOUD_CHECKPOINT = 32_000_000
+cloud_import_lock = threading.Lock()
 CHECKPOINT_PATTERN = re.compile(r"^model_(?:\d+|bc)\.pt$")
 router = APIRouter(prefix="/api/training", tags=["training"])
 manager_lock = threading.Lock()
@@ -78,6 +88,11 @@ class SelectIsaacTaskRequest(BaseModel):
 
 class SelectCheckpointRequest(BaseModel):
     checkpoint: Optional[str] = Field(default=None, max_length=160)
+
+
+class CloudCheckpointRequest(BaseModel):
+    job: str = Field(max_length=40)
+    name: str = Field(max_length=40)
 
 
 class DeleteCheckpointRequest(BaseModel):
@@ -332,7 +347,8 @@ def list_training_runs(
     isaac_task: Optional[IsaacTaskId] = Query(default=None),
 ) -> Dict[str, object]:
     RUNS_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    runs = [_run_payload(path) for path in sorted(RUNS_DIRECTORY.iterdir(), reverse=True) if path.is_dir()]
+    runs = [_run_payload(path) for path in sorted(RUNS_DIRECTORY.iterdir(), reverse=True)
+            if path.is_dir() and not path.name.startswith(CLOUD_PREFIX)]
     active = next((run for run in runs if run["status"].get("status") in {"starting", "training", "paused"}), None)
     if engine:
         runs = [run for run in runs if run.get("config", {}).get("engine", "mujoco") == engine]
@@ -536,6 +552,60 @@ def checkpoint_status() -> Dict[str, object]:
     selected = _read_json(ISAAC_POLICY_SELECTION, {}).get("id")
     status = _read_json(ISAAC_STATUS_PATH, {"status": "unknown"})
     return {"selected": selected, "worker": status}
+
+
+def _website(path: str, limit: int) -> bytes:
+    request = urllib.request.Request(f"{WEBSITE_GPU_API}/{path}", headers={"User-Agent": "mujocoweb-backend"})
+    try:
+        with urllib.request.urlopen(request, timeout=40) as response:
+            data = response.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = str(json.loads(exc.read(2000)).get("detail"))
+        except (ValueError, AttributeError):
+            detail = f"The website answered {exc.code}."
+        raise HTTPException(status_code=502, detail=detail) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=502, detail="The home PC could not reach the website's checkpoint storage.") from exc
+    if len(data) > limit:
+        raise HTTPException(status_code=413, detail="This checkpoint is too large.")
+    return data
+
+
+@router.post("/cloud-checkpoints")
+def import_cloud_checkpoint(request: CloudCheckpointRequest) -> Dict[str, object]:
+    """Fetch a RunPod checkpoint to this PC, also while its training is running, so it plays like a local one."""
+    if not CLOUD_JOB_PATTERN.fullmatch(request.job) or not CLOUD_CHECKPOINT_PATTERN.fullmatch(request.name):
+        raise HTTPException(status_code=400, detail="Invalid checkpoint.")
+    run_directory = RUNS_DIRECTORY / f"{CLOUD_PREFIX}{request.job}"
+    path = run_directory / "checkpoints" / request.name
+    checkpoint_id = f"{run_directory.name}/{request.name}"
+    with cloud_import_lock:
+        if path.is_file():
+            return {"id": checkpoint_id, "fetched": False}
+        query = urllib.parse.urlencode({"id": request.job, "name": request.name})
+        config = _read_json(run_directory / "config.json", None)
+        if config is None:
+            job = json.loads(_website(f"job?{urllib.parse.urlencode({'id': request.job, 'from': 0, 'to': 0})}", 20_000_000))["job"]
+            if task_catalog.get(str(job.get("task"))) is None:
+                raise HTTPException(status_code=409, detail="This run's task does not exist on the home PC.")
+            config = {"engine": "isaaclab", "source": "runpod", "name": f"{str(job.get('name'))[:60]} · RunPod", "user": "cloud",
+                      "isaac_task": job["task"], "iterations": job.get("iterations"), "num_envs": job.get("numEnvs")}
+        data = _website(f"checkpoint?{query}", MAX_CLOUD_CHECKPOINT)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(run_directory / "config.json", config)
+        download = path.with_suffix(".download")
+        download.write_bytes(data)
+        try:
+            result = subprocess.run([str(ISAACLAB_PYTHON), str(ROOT / "checkpoint_import.py"), str(download), str(path)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(status_code=504, detail="Checking the checkpoint took too long.") from exc
+        finally:
+            download.unlink()
+        if result.returncode or not path.is_file():
+            raise HTTPException(status_code=422, detail="This file is not a plain policy checkpoint, so it was not opened.")
+    return {"id": checkpoint_id, "fetched": True}
 
 
 @router.delete("/checkpoints")
