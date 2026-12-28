@@ -340,6 +340,16 @@ def list_training_runs(
     return {"runs": runs[:20], "active_run": active}
 
 
+@router.get("/runs/{run_id}/curve")
+def get_training_curve(run_id: str, start: int = Query(default=0, alias="from", ge=0), end: Optional[int] = Query(default=None, alias="to", ge=0)) -> Dict[str, object]:
+    """One run's curve in more detail than the run list has, optionally only a range of iterations."""
+    if not RUN_ID_PATTERN.fullmatch(run_id):
+        raise HTTPException(status_code=400, detail="Invalid training run ID.")
+    metrics = _read_json(RUNS_DIRECTORY / run_id / "metrics.json", {}).get("metrics", [])
+    metrics = [item for item in metrics if start <= item["iteration"] and (end is None or item["iteration"] <= end)]
+    return {"metrics": [{key: item.get(key) for key in ("iteration", "reward_mean", "vf_error_after")} for item in _sample_metrics(metrics, 1000)]}
+
+
 @router.get("/runs/{run_id}")
 def get_training_run(run_id: str) -> Dict[str, object]:
     if not RUN_ID_PATTERN.fullmatch(run_id):

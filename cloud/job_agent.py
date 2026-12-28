@@ -140,6 +140,38 @@ def sample_gpu() -> None:
         time.sleep(5)
 
 
+def curve(directory: Path, points: int, query: dict | None = None) -> list[dict]:
+    """The whole curve (or ``from``..``to`` of it), evenly thinned to at most ``points``, without the unused fields."""
+    metrics = read_json(directory / "metrics.json", {}).get("metrics", [])
+    try:
+        low, high = float((query or {}).get("from", 0)), float((query or {}).get("to", "inf"))
+    except ValueError:
+        low, high = 0, float("inf")
+    metrics = [item for item in metrics if low <= item["iteration"] <= high]
+    if len(metrics) > points:
+        metrics = [metrics[round(index * (len(metrics) - 1) / (points - 1))] for index in range(points)]
+    return [{key: item.get(key, 0) for key in ("iteration", "reward_mean", "vf_error_after", "seconds", "fps")} for item in metrics]
+
+
+def upload_curve(run_id: str) -> None:
+    """Store the finished run's curve on the website, so it outlives this GPU."""
+    metrics = curve(RUNS / run_id, 5000)
+    if not UPLOAD_URL or not TOKEN or not metrics:
+        return
+    separator = "&" if "?" in UPLOAD_URL else "?"
+    request = urllib.request.Request(f"{UPLOAD_URL}{separator}run={urllib.parse.quote(run_id)}&name=metrics.json",
+                                     data=json.dumps(metrics).encode(), method="POST",
+                                     headers={"Content-Type": "application/octet-stream", "x-job-token": TOKEN, "User-Agent": "mujocoweb-job-agent"})
+    for _ in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                response.read()
+            return
+        except Exception as exc:  # noqa: BLE001 - the website can still ask for it while the GPU is on
+            note(f"run {run_id}: curve upload failed: {type(exc).__name__}: {exc}")
+            time.sleep(3)
+
+
 def upload_checkpoints(run_id: str, final: bool = False) -> None:
     """Send every new, completely written checkpoint of one run to the website."""
     if not UPLOAD_URL or not TOKEN:
@@ -276,6 +308,7 @@ def run_training(run_id: str) -> None:
                 spec["phase"] = "failed"
         spec["finished_at"] = time.time()
         worker = None
+    upload_curve(run_id)
     upload_checkpoints(run_id, final=True)
 
 
@@ -393,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
                 "started_at": spec["started_at"] or spec["queued_at"], "deadline": spec.get("deadline") or 0, "now": time.time(),
                 "linger_seconds": 0,
                 "status": read_json(directory / "status.json", {}),
-                "metrics": read_json(directory / "metrics.json", {}).get("metrics", [])[-300:],
+                "metrics": curve(directory, 1000, self._query()),
                 "checkpoints": sorted(p.name for p in (directory / "checkpoints").glob("model_*.pt")),
                 "gpu": gpu_sample,
                 "log_tail": log_tail(directory / "training.log") if phase != "queued" else log_tail(AGENT_LOG, 20),
