@@ -435,8 +435,8 @@ class Handler(BaseHTTPRequestHandler):
                 }
             except (AttributeError, KeyError, TypeError, ValueError):
                 return self._send(400, {"error": "bad run"})
-            if not RUN_ID.match(run_id) or not TASK_ID.match(spec["task"]) or not (1 <= spec["iterations"] <= 5000) \
-                    or not (1 <= spec["num_envs"] <= 4096) or not (60 <= spec["max_seconds"] <= 6 * 3600):
+            if not RUN_ID.match(run_id) or not TASK_ID.match(spec["task"]) or not (1 <= spec["iterations"] <= 1_000_000) \
+                    or not (1 <= spec["num_envs"] <= 4096) or not (60 <= spec["max_seconds"] <= 24 * 3600):
                 return self._send(400, {"error": "bad run"})
             with lock:
                 if session["phase"] in {"ending", "failed"}:
