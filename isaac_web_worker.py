@@ -45,9 +45,9 @@ parser.add_argument("--jpeg-quality", type=int, default=86)
 parser.add_argument("--max-fps", type=float, default=20.0)
 parser.add_argument("--training-max-fps", type=float, default=5.0)
 parser.add_argument("--desktop", action="store_true", help="Open Isaac Sim as a local desktop window")
-parser.add_argument("--task-mode", choices=("state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator"))
+parser.add_argument("--task-mode", choices=("state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"))
 parser.add_argument("--selection-directory")
-TASK_MODES = ("state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator")
+TASK_MODES = ("state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.enable_cameras = True
@@ -98,7 +98,7 @@ task_mode = args.task_mode or "state"
 if args.task_mode is None:
     try:
         selected_task = json.loads(task_selection_path.read_text(encoding="utf-8"))
-        if selected_task.get("task") in {"vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator"}:
+        if selected_task.get("task") in {"vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"}:
             task_mode = selected_task["task"]
     except (OSError, ValueError, TypeError):
         pass
@@ -232,6 +232,9 @@ try:
             effective_task = "Isaac-Franka-Test-Tube-Lift-Play-v0"
         elif task_mode == "labware":
             effective_task = "Isaac-Franka-Labware-Placement-Play-v0"
+        elif task_mode == "cartpole":
+            import isaac_quick_cartpole_task  # noqa: F401
+            effective_task = "Isaac-Quick-Cartpole-Play-v0"
         else:
             effective_task = "Isaac-Lift-Cube-Franka-Play-v0" if checkpoint_id else args.task
         env_cfg = parse_env_cfg(effective_task, device=args.device, num_envs=1)
@@ -296,6 +299,7 @@ try:
             "incubator": {"target": (0.48, 0.08, 0.20), "orbit": (-90.0, 16.0, 1.90)},
             "cell_lab": {"target": (0.0, 1.0, 0.40), "orbit": (-65.0, 20.0, 7.0)},
             "cell_lab_incubator": {"target": (.28, .20, .26), "orbit": (-110.0, 18.0, 2.8)},
+            "cartpole": {"target": (0.0, 0.0, 2.3), "orbit": (0.0, 6.0, 6.5)},
         }
         camera_preset = camera_presets.get(task_mode, camera_presets["state"])
         default_camera_target = torch.tensor(
@@ -491,7 +495,11 @@ try:
             "normal_episode_length_s": float(env.unwrapped.cfg.episode_length_s),
         }
         robot = env.unwrapped.scene["robot"]
-        hand_body_index = robot.body_names.index("panda_hand")
+        # Teleoperation, demos and the scripted arm preview need the Franka;
+        # other robots (the quick cart-pole) skip them.
+        is_franka = "panda_hand" in robot.body_names
+        has_object = "object" in env.unwrapped.scene.keys()
+        hand_body_index = robot.body_names.index("panda_hand") if is_franka else 0
         jacobian_body_index = hand_body_index - 1 if robot.is_fixed_base else hand_body_index
         teleop_ik = DifferentialIKController(
             DifferentialIKControllerCfg(command_type="pose", use_relative_mode=False, ik_method="dls"),
@@ -505,6 +513,8 @@ try:
 
         def set_teleop_drive_gains(enabled: bool) -> None:
             """Use Isaac's recommended stiff Franka gains only for task-space teleoperation."""
+            if not is_franka:
+                return
             if enabled:
                 robot.write_joint_stiffness_to_sim(400.0, joint_ids=list(range(7)))
                 robot.write_joint_damping_to_sim(80.0, joint_ids=list(range(7)))
@@ -805,6 +815,8 @@ try:
                             f"({offset[0]:+.4f}, {offset[1]:+.4f}) m",
                             flush=True,
                         )
+                    elif command_type.startswith("demo_") and not is_franka:
+                        print(f"Ignoring {command_type}: demonstrations need the Franka arm", flush=True)
                     elif command_type == "demo_start":
                         demo_state.update({"active": True, "recording": True, "name": command["name"], "user": command["user"],
                             "movement": np.zeros(3, dtype=np.float32), "gripper": 1.0, "observations": [], "actions": [],
@@ -970,12 +982,13 @@ try:
                     else:
                         phase = step * 0.018
                         actions = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
-                        actions[:, 0] = 0.22 * math.sin(phase)
-                        actions[:, 1] = 0.16 * math.sin(phase * 0.73 + 0.8)
-                        actions[:, 3] = 0.18 * math.sin(phase * 0.51)
-                        actions[:, 5] = 0.12 * math.cos(phase * 0.67)
-                        actions[:, 7] = 1.0 if math.sin(phase * 0.35) > 0 else -1.0
-                        if task_mode in {"rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator"}:
+                        if is_franka:
+                            actions[:, 0] = 0.22 * math.sin(phase)
+                            actions[:, 1] = 0.16 * math.sin(phase * 0.73 + 0.8)
+                            actions[:, 3] = 0.18 * math.sin(phase * 0.51)
+                            actions[:, 5] = 0.12 * math.cos(phase * 0.67)
+                            actions[:, 7] = 1.0 if math.sin(phase * 0.35) > 0 else -1.0
+                        if is_franka and task_mode in {"rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator"}:
                             # No pretending a sinusoidal preview is a trained
                             # insertion policy. Hold the arm until teleop or a
                             # separately trained checkpoint is selected.
@@ -1037,8 +1050,8 @@ try:
                         "rack_estimated_tube": inference_policy.measured_pose[0, :3].tolist() if task_mode == "rack_vision" and hasattr(inference_policy, "measured_pose") else None,
                         "rack_estimated_goal": inference_policy.measured_destination[0].tolist() if task_mode == "rack_vision" and hasattr(inference_policy, "measured_destination") else None,
                         "vision_estimated_position": policy_observations[0, 18:21].tolist() if task_mode == "vision" and policy_observations is not None else None,
-                        "object_position": env.unwrapped.scene["object"].data.root_pos_w[0].tolist(),
-                        "object_velocity": env.unwrapped.scene["object"].data.root_vel_w[0].tolist(),
+                        "object_position": env.unwrapped.scene["object"].data.root_pos_w[0].tolist() if has_object else None,
+                        "object_velocity": env.unwrapped.scene["object"].data.root_vel_w[0].tolist() if has_object else None,
                         "incubator_door_angle": -math.degrees(float(env.unwrapped.scene["incubator"].data.joint_pos[0, 0])) if task_mode in {"rack_five", "incubator"} else None,
                         "incubator_inspect": bool(getattr(inference_policy, "inspect", False)) if task_mode == "cell_lab_incubator" else None,
                         "end_effector_position": robot.data.body_pos_w[0, hand_body_index].tolist(),

@@ -48,15 +48,15 @@ class StartTrainingRequest(BaseModel):
     trajectories: int = Field(default=3, ge=1, le=8)
     horizon: int = Field(default=200, ge=20, le=500)
     seed: int = Field(default=123, ge=0, le=2_147_483_647)
-    num_envs: Literal[16, 32, 64, 128, 256, 512] = 256
+    num_envs: Literal[16, 32, 64, 128, 256, 512, 1024, 2048, 4096] = 256
     resume_checkpoint: Optional[str] = Field(default=None, max_length=160)
-    isaac_task: Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator"] = "state"
+    isaac_task: Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"] = "state"
     demo_ids: List[str] = Field(default_factory=list, max_length=8)
     bc_epochs: int = Field(default=200, ge=1, le=2000)
 
 
 class SelectIsaacTaskRequest(BaseModel):
-    task: Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator"]
+    task: Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"]
 
 
 class SelectCheckpointRequest(BaseModel):
@@ -314,7 +314,7 @@ def _active_run() -> Dict[str, object] | None:
 @router.get("/runs")
 def list_training_runs(
     engine: Optional[Literal["mujoco", "isaaclab"]] = Query(default=None),
-    isaac_task: Optional[Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator"]] = Query(default=None),
+    isaac_task: Optional[Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"]] = Query(default=None),
 ) -> Dict[str, object]:
     RUNS_DIRECTORY.mkdir(parents=True, exist_ok=True)
     runs = [_run_payload(path) for path in sorted(RUNS_DIRECTORY.iterdir(), reverse=True) if path.is_dir()]
@@ -338,7 +338,7 @@ def get_training_run(run_id: str) -> Dict[str, object]:
 
 @router.get("/checkpoints")
 def list_checkpoints(
-    isaac_task: Optional[Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator"]] = Query(default=None),
+    isaac_task: Optional[Literal["state", "vision", "labware_lift", "labware", "graspgen", "rack_insert", "rack_vision", "rack_five", "incubator", "cell_lab", "cell_lab_incubator", "cartpole"]] = Query(default=None),
 ) -> Dict[str, object]:
     selected = _read_json(ISAAC_POLICY_SELECTION, {}).get("id")
     return {"checkpoints": _checkpoint_payloads(isaac_task), "selected": selected}
@@ -584,6 +584,10 @@ def start_training(request: StartTrainingRequest) -> Dict[str, object]:
             raise HTTPException(status_code=422, detail="This scene/reference is playback-only; no PPO learning objective is configured yet.")
         if request.engine == "isaaclab" and request.isaac_task in {"graspgen", "rack_vision"}:
             raise HTTPException(status_code=422, detail="This reference controller is playback-only, not a PPO actor. Select the original lift or upright insertion task for training.")
+        if request.engine == "isaaclab" and request.num_envs > 512 and request.isaac_task != "cartpole":
+            raise HTTPException(status_code=422, detail="More than 512 parallel environments are only allowed for the quick cart-pole task.")
+        if request.engine == "isaaclab" and request.isaac_task == "cartpole" and request.iterations > 500:
+            raise HTTPException(status_code=422, detail="Cart-pole training is limited to 500 iterations.")
         if request.engine == "mujoco" and request.iterations > 25:
             raise HTTPException(status_code=422, detail="MuJoCo web training is limited to 25 iterations per run.")
         user = re.sub(r"[^A-Za-z0-9_-]", "-", request.user).strip("-")[:32] or "Guest"
