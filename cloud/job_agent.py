@@ -61,6 +61,7 @@ queue: list[str] = []
 worker: subprocess.Popen | None = None
 gpu_sample: dict = {}
 uploaded: dict[str, set[str]] = {}
+kept_uploads: dict[str, set[str]] = {}  # requested checkpoints that are stored
 upload_state = {"error": None}
 upload_lock = threading.Lock()
 
@@ -181,8 +182,13 @@ def upload_curve(run_id: str) -> None:
             time.sleep(3)
 
 
+def requested_checkpoints(run_id: str) -> list[str]:
+    """Checkpoints the user asked for with the button; the website keeps all of them."""
+    return read_json(RUNS / run_id / "manual_checkpoints.json", [])
+
+
 def upload_checkpoints(run_id: str, final: bool = False) -> None:
-    """Send the newest checkpoint and an even spread of the earlier ones to the website, which keeps 40 per run."""
+    """Send requested checkpoints, the newest one and an even spread of the earlier ones (the website keeps 40 of these)."""
     if not UPLOAD_URL or not TOKEN:
         return
     with upload_lock:
@@ -191,9 +197,11 @@ def upload_checkpoints(run_id: str, final: bool = False) -> None:
         ready = sorted((path for path in (RUNS / run_id / "checkpoints").glob("model_*.pt")
                         if final or time.time() - path.stat().st_mtime >= 5), key=lambda path: number(path.name))
         spacing = runs[run_id]["iterations"] / 40
-        chosen, numbers = [], [number(name) for name in done]
+        kept = kept_uploads.setdefault(run_id, set())
+        requested = [name for name in requested_checkpoints(run_id) if name not in kept]
+        chosen, numbers = [RUNS / run_id / "checkpoints" / name for name in requested], [number(name) for name in done]
         for path in ready[-1:] + ready[:-1]:  # the newest first: it matters most if the GPU goes away
-            if path.name in done or (path is not ready[-1] and any(abs(number(path.name) - other) < spacing for other in numbers)):
+            if path.name in done or path.name in requested or (path is not ready[-1] and any(abs(number(path.name) - other) < spacing for other in numbers)):
                 continue
             chosen.append(path)
             numbers.append(number(path.name))
@@ -201,13 +209,15 @@ def upload_checkpoints(run_id: str, final: bool = False) -> None:
             runs[run_id]["uploads_left"] = len(chosen) - index
             separator = "&" if "?" in UPLOAD_URL else "?"
             request = urllib.request.Request(
-                f"{UPLOAD_URL}{separator}run={urllib.parse.quote(run_id)}&name={path.name}", data=path.read_bytes(), method="POST",
+                f"{UPLOAD_URL}{separator}run={urllib.parse.quote(run_id)}&name={path.name}{'&keep=1' if path.name in requested else ''}", data=path.read_bytes(), method="POST",
                 headers={"Content-Type": "application/octet-stream", "x-job-token": TOKEN, "User-Agent": "mujocoweb-job-agent"},
             )
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
                     response.read()
                 done.add(path.name)
+                if path.name in requested:
+                    kept.add(path.name)
                 upload_state["error"] = None
             except Exception as exc:  # noqa: BLE001 - retried on the next pass, reported to the website
                 upload_state["error"] = f"{path.name}: {type(exc).__name__}: {exc}"[:300]
@@ -216,7 +226,11 @@ def upload_checkpoints(run_id: str, final: bool = False) -> None:
 
 def upload_loop() -> None:
     while True:
-        time.sleep(15)
+        for _ in range(15):  # a requested checkpoint goes out at once
+            time.sleep(1)
+            current = session["current"]
+            if current and set(requested_checkpoints(current)) - kept_uploads.get(current, set()):
+                break
         current = session["current"]
         if current:
             upload_checkpoints(current)
@@ -448,6 +462,7 @@ class Handler(BaseHTTPRequestHandler):
                 "status": read_json(directory / "status.json", {}),
                 "metrics": curve(directory, 1000, self._query()),
                 "checkpoints": sorted(p.name for p in (directory / "checkpoints").glob("model_*.pt")),
+                "manual_checkpoints": requested_checkpoints(run_id),
                 "gpu": gpu_sample,
                 "log_tail": log_tail(directory / "training.log") if phase != "queued" else log_tail(AGENT_LOG, 20),
                 "uploaded": sorted(uploaded.get(run_id, set())), "uploads_left": spec.get("uploads_left", 0),
@@ -508,6 +523,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, {"ok": True})
             if run_id and run_id == session["current"]:
                 threading.Thread(target=stop_worker, args=("cancelled",), daemon=True).start()
+            return self._send(200, {"ok": True})
+        if path == "/checkpoint":
+            run_id = query.get("run", "")
+            if not run_id or run_id != session["current"] or runs[run_id]["phase"] != "training":
+                return self._send(409, {"error": "this run is not training"})
+            (RUNS / run_id / "checkpoint.request").touch()
             return self._send(200, {"ok": True})
         if path == "/terminate":
             session["ending_reason"] = "ended by the user"

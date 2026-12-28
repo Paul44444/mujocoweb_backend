@@ -37,7 +37,7 @@ stopping = False
 child: subprocess.Popen[str] | None = None
 
 
-def atomic_json(path: Path, value: dict) -> None:
+def atomic_json(path: Path, value: object) -> None:
     temporary = path.with_suffix(path.suffix + ".next")
     temporary.write_text(json.dumps(value, indent=2), encoding="utf-8")
     os.replace(temporary, path)
@@ -67,7 +67,9 @@ def sync_checkpoints(output_directory: Path | None, destination: Path) -> list[s
     for source in output_directory.glob("model_*.pt"):
         target = destination / source.name
         if not target.exists() or target.stat().st_mtime_ns != source.stat().st_mtime_ns:
-            shutil.copy2(source, target)
+            temporary = destination / f"{source.name}.next"
+            shutil.copy2(source, temporary)
+            os.replace(temporary, target)
     return sorted(
         (path.name for path in destination.glob("model_*.pt")),
         # The supervisor runs under Python 3.8 (str.removeprefix/removesuffix
@@ -134,6 +136,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, stop_worker)
 
     metrics: list[dict] = []
+    manual_checkpoints: list[str] = []
     current: dict = {}
     first_raw_iteration: int | None = None
     output_directory: Path | None = None
@@ -180,7 +183,7 @@ def main() -> None:
         if not train_script.is_file():
             raise FileNotFoundError(f"Isaac Lab training script not found: {train_script}")
         command = [
-            str(ISAACLAB_PYTHON), "-u", str(train_script),
+            str(ISAACLAB_PYTHON), "-u", str(ROOT / "isaac_train_launcher.py"), str(train_script),
             "--task", task,
             "--num_envs", str(args.num_envs),
             "--max_iterations", str(args.iterations),
@@ -203,6 +206,7 @@ def main() -> None:
                 "--checkpoint", f"^{re.escape(staged_checkpoint.name)}$",
             ])
         environment = os.environ.copy()
+        environment["CHECKPOINT_REQUEST_FILE"] = str(run_directory / "checkpoint.request")
         environment["ISAAC_TASK_KEY"] = args.isaac_task
         environment["ISAAC_TASK_MODULE"] = entry.get("module") or ""
         environment["PYTHONPATH"] = f"{ROOT}:{environment.get('PYTHONPATH', '')}"
@@ -259,6 +263,13 @@ def main() -> None:
                 "Error executing job with overrides",
             )):
                 fatal_error = line
+            requested = re.match(r"\[checkpoint\] saved (model_\d+\.pt)$", line)
+            if requested:
+                output_directory = output_directory or find_output_directory(run_name, experiment)
+                sync_checkpoints(output_directory, checkpoints_directory)
+                if requested.group(1) not in manual_checkpoints:
+                    manual_checkpoints.append(requested.group(1))
+                atomic_json(run_directory / "manual_checkpoints.json", manual_checkpoints)
             iteration_match = re.search(r"Learning iteration\s+(\d+)\s*/\s*(\d+)", line)
             if iteration_match:
                 publish_current()

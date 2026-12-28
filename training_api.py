@@ -310,6 +310,7 @@ def _run_payload(run_directory: Path) -> Dict[str, object]:
         "bc_validation": _read_json(run_directory / "bc_rollout_validation.json", {}),
         "demo_ppo": _read_json(run_directory / "demo_ppo_status.json", {}),
         "checkpoints": [path.name for path in checkpoints],
+        "manual_checkpoints": _read_json(run_directory / "manual_checkpoints.json", []),
     }
 
 
@@ -767,6 +768,21 @@ def stop_training(run_id: str) -> Dict[str, object]:
             "paused_at": time.time(),
         })
         return _run_payload(run_directory)
+
+
+@router.post("/runs/{run_id}/checkpoint")
+def request_checkpoint(run_id: str) -> Dict[str, object]:
+    """Ask a running Isaac Lab trainer to save a checkpoint at the end of its current iteration."""
+    if not RUN_ID_PATTERN.fullmatch(run_id):
+        raise HTTPException(status_code=400, detail="Invalid training run ID.")
+    run_directory = RUNS_DIRECTORY / run_id
+    if not run_directory.is_dir():
+        raise HTTPException(status_code=404, detail="Training run not found.")
+    payload = _run_payload(run_directory)
+    if payload["config"].get("engine") != "isaaclab" or payload["status"].get("status") not in {"starting", "training"}:
+        raise HTTPException(status_code=409, detail="Only a running Isaac Lab training can save a checkpoint.")
+    (run_directory / "checkpoint.request").touch()
+    return {"ok": True}
 
 
 @router.post("/runs/{run_id}/cancel")
