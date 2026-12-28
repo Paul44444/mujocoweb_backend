@@ -5,8 +5,10 @@ import json
 import os
 import sys
 
-script = Path("/home/paul/IsaacLab/scripts/reinforcement_learning/rsl_rl/train.py")
+# ISAACLAB_ROOT points at Isaac Lab on a RunPod pod; the home PC keeps its default.
+script = Path(os.environ.get("ISAACLAB_ROOT", "/home/paul/IsaacLab")) / "scripts" / "reinforcement_learning" / "rsl_rl" / "train.py"
 sys.path.insert(0, str(script.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 source = script.read_text(encoding="utf-8")
 source = source.replace("import os\n", "import os\nimport json\nfrom pathlib import Path\n", 1)
 marker = "import isaaclab_tasks  # noqa: F401"
