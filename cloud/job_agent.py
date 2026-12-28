@@ -112,6 +112,14 @@ def terminate_pod() -> None:
         session["terminate_error"] = f"{type(exc).__name__}: {exc}"
 
 
+def kill_group(process: subprocess.Popen) -> None:
+    """End everything the worker started: Isaac can ignore a polite stop and would keep the GPU busy."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def stop_worker(reason: str) -> None:
     with lock:
         current = session["current"]
@@ -123,7 +131,8 @@ def stop_worker(reason: str) -> None:
         try:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            process.kill()
+            pass
+        kill_group(process)
 
 
 def sample_gpu() -> None:
@@ -173,13 +182,17 @@ def upload_curve(run_id: str) -> None:
 
 
 def upload_checkpoints(run_id: str, final: bool = False) -> None:
-    """Send every new, completely written checkpoint of one run to the website."""
+    """Send the newest checkpoint and an even spread of the earlier ones to the website, which keeps 40 per run."""
     if not UPLOAD_URL or not TOKEN:
         return
     with upload_lock:
         done = uploaded.setdefault(run_id, set())
-        for path in sorted((RUNS / run_id / "checkpoints").glob("model_*.pt"), key=lambda p: p.stat().st_mtime):
-            if path.name in done or (not final and time.time() - path.stat().st_mtime < 5):
+        number = lambda name: int(name[len("model_"):-len(".pt")])  # noqa: E731
+        ready = sorted((path for path in (RUNS / run_id / "checkpoints").glob("model_*.pt")
+                        if final or time.time() - path.stat().st_mtime >= 5), key=lambda path: number(path.name))
+        spacing = runs[run_id]["iterations"] / 40
+        for path in ready[-1:] + ready[:-1]:  # the newest first: it matters most if the GPU goes away
+            if path.name in done or (path is not ready[-1] and any(abs(number(path.name) - number(name)) < spacing for name in done)):
                 continue
             separator = "&" if "?" in UPLOAD_URL else "?"
             request = urllib.request.Request(
@@ -288,13 +301,14 @@ def run_training(run_id: str) -> None:
         log_file.write(f"[agent] {time.strftime('%H:%M:%S')} starting: {' '.join(command)}\n".encode())
         with lock:
             worker = subprocess.Popen(command, cwd=str(code), env=child_environment(), stdin=subprocess.DEVNULL,
-                                      stdout=log_file, stderr=subprocess.STDOUT)
+                                      stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
             spec.update(phase="training", started_at=time.time(), deadline=deadline)
         while worker.poll() is None:
             if time.time() > deadline:
                 log_file.write(b"[agent] runtime limit reached, stopping the trainer\n")
                 stop_worker("time_limit")
             time.sleep(2)
+    kill_group(worker)
     final = read_json(directory / "status.json", {}).get("status")
     with lock:
         if spec["reason"] == "cancelled":
