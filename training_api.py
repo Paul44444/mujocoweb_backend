@@ -388,9 +388,45 @@ def select_isaac_task(request: SelectIsaacTaskRequest, background_tasks: Backgro
     else:
         _write_json(ISAAC_POLICY_SELECTION, {"id": None, "path": None, "isaac_task": request.task})
     _write_json(ISAAC_TASK_SELECTION, {"task": request.task, "selected_at": time.time()})
+    worker_status = _read_json(ISAAC_STATUS_PATH, {}).get("status")
+    if worker_status in {"ready", "switching_policy"} and _isaac_worker_active():
+        # Warm path: the running worker closes its environment and builds the
+        # next one in-process (Kit and all modules stay loaded).
+        _write_json(ISAAC_STATUS_PATH, {"status": "switching", "task": request.task})
+        _publish_isaac_command({"type": "task_switch", "task": request.task})
+        background_tasks.add_task(_ensure_isaac_task_switch, request.task)
+        return {"task": request.task, "status": "switching", "restarting": False,
+                "estimated_seconds": IN_PROCESS_SWITCH_SECONDS.get(request.task, 6)}
     _write_json(ISAAC_STATUS_PATH, {"status": "restarting", "task": request.task})
     background_tasks.add_task(_restart_isaac_runtime)
     return {"task": request.task, "status": "restarting", "restarting": True, "estimated_seconds": 45}
+
+
+IN_PROCESS_SWITCH_SECONDS = {"cell_lab": 12, "cell_lab_incubator": 12}
+
+
+def _isaac_worker_active() -> bool:
+    try:
+        return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "mujocoweb-isaac.service"],
+                              timeout=5, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _ensure_isaac_task_switch(task: str, timeout: float = 120.0) -> None:
+    """Fall back to the cold restart if the warm switch does not finish."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(1.0)
+        if _read_json(ISAAC_TASK_SELECTION, {}).get("task") != task:
+            return  # a newer selection took over
+        status = _read_json(ISAAC_STATUS_PATH, {})
+        if status.get("task") == task and status.get("status") == "ready":
+            return
+        if status.get("status") in {"restarting", "stopped"} and not _isaac_worker_active():
+            break  # worker recycled itself or crashed: cold start right away
+    _write_json(ISAAC_STATUS_PATH, {"status": "restarting", "task": task})
+    _restart_isaac_runtime()
 
 
 def _run_isaac_desktop(task: str) -> None:
