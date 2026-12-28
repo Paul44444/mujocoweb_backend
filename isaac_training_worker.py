@@ -26,6 +26,7 @@ ISAACLAB_PYTHON = Path(
 )
 TRAIN_SCRIPT = ISAACLAB_ROOT / "scripts" / "reinforcement_learning" / "rsl_rl" / "train.py"
 VISION_TRAIN_SCRIPT = ROOT / "isaac_vision_train.py"
+QUICK_TRAIN_SCRIPT = ROOT / "isaac_quick_train.py"
 TASKS = {
     "state": "Isaac-Lift-Cube-Franka-v0",
     "vision": "Isaac-Lift-Cube-Franka-Vision-v0",
@@ -108,7 +109,8 @@ def main() -> None:
     args = parser.parse_args()
     task = TASKS[args.isaac_task]
     experiment = EXPERIMENTS[args.isaac_task]
-    train_script = VISION_TRAIN_SCRIPT if args.demo_path or args.isaac_task in {"vision", "labware_lift", "labware", "rack_insert", "cartpole"} else TRAIN_SCRIPT
+    train_script = (QUICK_TRAIN_SCRIPT if args.isaac_task == "cartpole"
+                    else VISION_TRAIN_SCRIPT if args.demo_path or args.isaac_task in {"vision", "labware_lift", "labware", "rack_insert"} else TRAIN_SCRIPT)
 
     run_directory = Path(args.run_directory).resolve()
     run_directory.mkdir(parents=True, exist_ok=True)
