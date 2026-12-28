@@ -1,15 +1,18 @@
-"""Job agent that runs inside a rented RunPod GPU pod.
+"""Session agent that runs inside a rented RunPod GPU pod.
 
 The website's broker (Vercel functions in the mujocoweb repo) creates a pod
-from the official Isaac Lab image, clones this repository and starts this file.
-The agent then
+from the official Isaac Lab image and starts this file. The agent
 
-* runs the same ``isaac_training_worker.py`` the home PC uses,
-* serves progress, log tail and checkpoints on port 8000 (RunPod HTTP proxy),
-  but only to callers that send the per-job token,
-* enforces a hard runtime limit and terminates its own pod when the job has
-  finished, failed, was cancelled or ran out of time, so a forgotten job
-  cannot keep spending money.
+* downloads this repository and warms Isaac up once (first start of the pod),
+* then stays ready and runs one training after another, each with the same
+  ``isaac_training_worker.py`` the home PC uses, so a pod rented in the morning
+  takes every further training without the long first start,
+* serves progress, log tail and checkpoints per run on port 8000 (RunPod HTTP
+  proxy), but only to callers that send the per-pod token,
+* uploads every checkpoint to the website so it outlives the pod,
+* frees its own GPU when nobody uses it: no training and no keep-alive from
+  the open website for ``JOB_IDLE_SECONDS``, or at ``JOB_SESSION_UNTIL`` at
+  the latest, so a forgotten pod cannot keep spending money.
 
 Only the Python standard library is used, so it runs with Isaac Sim's Python.
 """
@@ -20,11 +23,13 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -32,28 +37,36 @@ JOB = Path(os.environ.get("JOB_DIRECTORY", "/job"))
 CODE = Path(os.environ.get("JOB_CODE_DIRECTORY", str(JOB / "code")))
 CODE_REPO = os.environ.get("JOB_CODE_REPO", "Paul44444/mujocoweb_backend")
 CODE_REF = os.environ.get("JOB_CODE_REF", "main")
-RUN = JOB / "run"
-LOG = RUN / "training.log"
+RUNS = JOB / "runs"
+AGENT_LOG = JOB / "agent.log"
 TOKEN = os.environ.get("JOB_TOKEN", "")
-TASK = os.environ.get("JOB_TASK", "state")
-ITERATIONS = int(os.environ.get("JOB_ITERATIONS", "50"))
-NUM_ENVS = int(os.environ.get("JOB_NUM_ENVS", "256"))
-SEED = int(os.environ.get("JOB_SEED", "123"))
-MAX_SECONDS = int(os.environ.get("JOB_MAX_SECONDS", "1200"))
-LINGER_SECONDS = int(os.environ.get("JOB_LINGER_SECONDS", "300"))
 UPLOAD_URL = os.environ.get("JOB_UPLOAD_URL", "")  # website endpoint that stores checkpoints permanently
+IDLE_SECONDS = int(os.environ.get("JOB_IDLE_SECONDS", "1200"))
+SESSION_UNTIL = float(os.environ.get("JOB_SESSION_UNTIL", str(time.time() + 3600)))
+WARMUP = os.environ.get("JOB_WARMUP", "1") == "1"
 ISAACLAB_ROOT = os.environ.get("ISAACLAB_ROOT") or ("/workspace/isaaclab" if Path("/workspace/isaaclab").is_dir() else "/isaaclab")
 ISAACLAB_PYTHON = os.environ.get("ISAACLAB_PYTHON") or str(Path(ISAACLAB_ROOT) / "_isaac_sim" / "python.sh")
+RUN_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+TASKS = {"state", "vision", "labware_lift", "labware", "rack_insert", "cartpole"}
 
 started_at = time.time()
-deadline = started_at + MAX_SECONDS
-state = {"phase": "starting", "finished_at": None, "reason": None, "terminate_error": None}
-worker: subprocess.Popen | None = None
 lock = threading.Lock()
+# Pod phases: setup (code download) · warming (first Isaac start) · ready · training · ending · failed
+session = {"phase": "setup", "ready_at": None, "last_activity": time.time(), "error": None, "terminate_error": None,
+           "current": None, "ending_reason": None}
+runs: dict[str, dict] = {}  # run id -> spec plus phase, reason, queued_at, started_at, finished_at
+queue: list[str] = []
+worker: subprocess.Popen | None = None
 gpu_sample: dict = {}
-uploaded: set[str] = set()
+uploaded: dict[str, set[str]] = {}
 upload_state = {"error": None}
 upload_lock = threading.Lock()
+
+
+def note(text: str) -> None:
+    AGENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with AGENT_LOG.open("a", encoding="utf-8") as handle:
+        handle.write(f"[agent] {time.strftime('%H:%M:%S')} {text}\n")
 
 
 def read_json(path: Path, fallback):
@@ -63,9 +76,9 @@ def read_json(path: Path, fallback):
         return fallback
 
 
-def log_tail(lines: int = 60) -> list[str]:
+def log_tail(path: Path, lines: int = 60) -> list[str]:
     try:
-        with LOG.open("rb") as handle:
+        with path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             handle.seek(max(0, size - 24000))
@@ -80,7 +93,7 @@ def terminate_pod() -> None:
     pod_id = os.environ.get("RUNPOD_POD_ID")
     key = os.environ.get("RUNPOD_API_KEY")
     if not pod_id or not key:
-        state["terminate_error"] = "no pod-scoped RunPod key in the container; the website broker terminates it"
+        session["terminate_error"] = "no pod-scoped RunPod key in the container; the website broker terminates it"
         return
     query = {"query": 'mutation { podTerminate(input:{podId:%s}) }' % json.dumps(pod_id)}
     request = urllib.request.Request(
@@ -92,15 +105,16 @@ def terminate_pod() -> None:
         with urllib.request.urlopen(request, timeout=30) as response:
             body = response.read().decode("utf-8", "replace")
         if '"errors"' in body:
-            state["terminate_error"] = body[:300]
+            session["terminate_error"] = body[:300]
     except Exception as exc:  # noqa: BLE001 - reported to the website
-        state["terminate_error"] = f"{type(exc).__name__}: {exc}"
+        session["terminate_error"] = f"{type(exc).__name__}: {exc}"
 
 
 def stop_worker(reason: str) -> None:
     with lock:
-        if state["reason"] is None:
-            state["reason"] = reason
+        current = session["current"]
+        if current and runs[current]["reason"] is None:
+            runs[current]["reason"] = reason
         process = worker
     if process and process.poll() is None:
         process.send_signal(signal.SIGTERM)
@@ -124,23 +138,24 @@ def sample_gpu() -> None:
         time.sleep(5)
 
 
-def upload_checkpoints(final: bool = False) -> None:
-    """Send every new, completely written checkpoint to the website, which keeps it after the pod is gone."""
+def upload_checkpoints(run_id: str, final: bool = False) -> None:
+    """Send every new, completely written checkpoint of one run to the website."""
     if not UPLOAD_URL or not TOKEN:
         return
     with upload_lock:
-        for path in sorted((RUN / "checkpoints").glob("model_*.pt"), key=lambda p: p.stat().st_mtime):
-            if path.name in uploaded or (not final and time.time() - path.stat().st_mtime < 5):
+        done = uploaded.setdefault(run_id, set())
+        for path in sorted((RUNS / run_id / "checkpoints").glob("model_*.pt"), key=lambda p: p.stat().st_mtime):
+            if path.name in done or (not final and time.time() - path.stat().st_mtime < 5):
                 continue
             separator = "&" if "?" in UPLOAD_URL else "?"
             request = urllib.request.Request(
-                f"{UPLOAD_URL}{separator}name={path.name}", data=path.read_bytes(), method="POST",
+                f"{UPLOAD_URL}{separator}run={urllib.parse.quote(run_id)}&name={path.name}", data=path.read_bytes(), method="POST",
                 headers={"Content-Type": "application/octet-stream", "x-job-token": TOKEN, "User-Agent": "mujocoweb-job-agent"},
             )
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
                     response.read()
-                uploaded.add(path.name)
+                done.add(path.name)
                 upload_state["error"] = None
             except Exception as exc:  # noqa: BLE001 - retried on the next pass, reported to the website
                 upload_state["error"] = f"{path.name}: {type(exc).__name__}: {exc}"[:300]
@@ -149,7 +164,9 @@ def upload_checkpoints(final: bool = False) -> None:
 def upload_loop() -> None:
     while True:
         time.sleep(15)
-        upload_checkpoints()
+        current = session["current"]
+        if current:
+            upload_checkpoints(current)
 
 
 def fetch_code() -> None:
@@ -171,20 +188,7 @@ def fetch_code() -> None:
             archive.extract(member, CODE)
 
 
-def supervise() -> None:
-    global worker
-    RUN.mkdir(parents=True, exist_ok=True)
-    try:
-        state["phase"] = "fetching_code"
-        fetch_code()
-    except Exception as exc:  # noqa: BLE001 - reported to the website
-        with LOG.open("ab") as log_file:
-            log_file.write(f"[agent] could not download the code: {type(exc).__name__}: {exc}\n".encode())
-        state.update(phase="failed", reason="setup", finished_at=time.time())
-        time.sleep(LINGER_SECONDS)
-        terminate_pod()
-        return
-    (RUN / "config.json").write_text(json.dumps({"engine": "isaaclab", "name": os.environ.get("JOB_NAME", "Cloud training"), "user": "cloud"}), encoding="utf-8")
+def child_environment() -> dict:
     environment = os.environ.copy()
     for secret in ("RUNPOD_API_KEY", "JOB_TOKEN"):
         environment.pop(secret, None)
@@ -195,38 +199,122 @@ def supervise() -> None:
         "PRIVACY_CONSENT": "Y",
         "OMNI_KIT_ACCEPT_EULA": "YES",
     })
-    command = [
+    return environment
+
+
+def worker_command(directory: Path, task: str, iterations: int, num_envs: int, seed: int) -> list[str]:
+    return [
         sys.executable, "-u", str(CODE / "isaac_training_worker.py"),
-        "--run-directory", str(RUN),
-        "--iterations", str(ITERATIONS),
-        "--num-envs", str(NUM_ENVS),
-        "--seed", str(SEED),
-        "--isaac-task", TASK,
+        "--run-directory", str(directory),
+        "--iterations", str(iterations),
+        "--num-envs", str(num_envs),
+        "--seed", str(seed),
+        "--isaac-task", task,
     ]
-    with LOG.open("ab", buffering=0) as log_file:
+
+
+def warm_up() -> None:
+    """Start Isaac once with a tiny training so shaders and caches exist before the first real run."""
+    directory = JOB / "warmup"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(json.dumps({"engine": "isaaclab", "name": "warm-up", "user": "cloud"}), encoding="utf-8")
+    with (directory / "training.log").open("ab", buffering=0) as log_file:
+        process = subprocess.run(worker_command(directory, "cartpole", 1, 16, 1), cwd=str(CODE), env=child_environment(),
+                                 stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT, timeout=900, check=False)
+    note(f"warm-up finished with exit code {process.returncode}")
+
+
+def run_training(run_id: str) -> None:
+    global worker
+    spec = runs[run_id]
+    directory = RUNS / run_id
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(json.dumps({"engine": "isaaclab", "name": spec["name"], "user": "cloud"}), encoding="utf-8")
+    deadline = time.time() + spec["max_seconds"]
+    with (directory / "training.log").open("ab", buffering=0) as log_file:
+        command = worker_command(directory, spec["task"], spec["iterations"], spec["num_envs"], spec["seed"])
         log_file.write(f"[agent] {time.strftime('%H:%M:%S')} starting: {' '.join(command)}\n".encode())
         with lock:
-            worker = subprocess.Popen(command, cwd=str(CODE), env=environment, stdin=subprocess.DEVNULL,
+            worker = subprocess.Popen(command, cwd=str(CODE), env=child_environment(), stdin=subprocess.DEVNULL,
                                       stdout=log_file, stderr=subprocess.STDOUT)
-            state["phase"] = "training"
+            spec.update(phase="training", started_at=time.time(), deadline=deadline)
         while worker.poll() is None:
             if time.time() > deadline:
                 log_file.write(b"[agent] runtime limit reached, stopping the trainer\n")
                 stop_worker("time_limit")
             time.sleep(2)
-    final = read_json(RUN / "status.json", {}).get("status")
+    final = read_json(directory / "status.json", {}).get("status")
     with lock:
-        if state["reason"] == "cancelled":
-            state["phase"] = "cancelled"
-        elif state["reason"] == "time_limit":
-            state["phase"] = "time_limit"
+        if spec["reason"] == "cancelled":
+            spec["phase"] = "cancelled"
+        elif spec["reason"] == "time_limit":
+            spec["phase"] = "time_limit"
         else:
-            state["phase"] = final if final in {"completed", "failed", "stopped"} else "failed"
-        state["finished_at"] = time.time()
-    upload_checkpoints(final=True)
-    # Leave the result readable for a short while, then free the GPU.
-    while time.time() < (state["finished_at"] or 0) + LINGER_SECONDS:
-        time.sleep(5)
+            spec["phase"] = final if final in {"completed", "failed", "stopped"} else "failed"
+        spec["finished_at"] = time.time()
+        worker = None
+    upload_checkpoints(run_id, final=True)
+
+
+def supervise() -> None:
+    RUNS.mkdir(parents=True, exist_ok=True)
+    try:
+        note("downloading the backend code")
+        fetch_code()
+    except Exception as exc:  # noqa: BLE001 - reported to the website
+        note(f"could not download the code: {type(exc).__name__}: {exc}")
+        session.update(phase="failed", error=f"could not download the code: {exc}"[:300])
+        time.sleep(180)
+        terminate_pod()
+        return
+    if WARMUP:
+        session["phase"] = "warming"
+        note("warming up Isaac (first start on this machine)")
+        try:
+            warm_up()
+        except Exception as exc:  # noqa: BLE001 - a failed warm-up still lets real runs try
+            note(f"warm-up failed: {type(exc).__name__}: {exc}")
+    session.update(phase="ready", ready_at=time.time(), last_activity=time.time())
+    note("ready for trainings")
+    while True:
+        run_id = None
+        with lock:
+            if queue and not session["ending_reason"]:
+                run_id = queue.pop(0)
+                session.update(phase="training", current=run_id)
+        if run_id:
+            note(f"training {run_id}")
+            try:
+                run_training(run_id)
+            except Exception as exc:  # noqa: BLE001 - the session continues with the next run
+                runs[run_id].update(phase="failed", finished_at=time.time(), error=f"{type(exc).__name__}: {exc}"[:300])
+            with lock:
+                session.update(phase="ready", current=None, last_activity=time.time())
+            continue
+        now = time.time()
+        reason = "session limit" if now > SESSION_UNTIL else "idle" if now > session["last_activity"] + IDLE_SECONDS else None
+        if reason or session["ending_reason"]:
+            session.update(phase="ending", ending_reason=session["ending_reason"] or reason)
+            note(f"ending the session ({session['ending_reason']})")
+            terminate_pod()
+            time.sleep(60)  # the website terminates it if the pod-scoped key failed
+            continue
+        time.sleep(2)
+
+
+def guard_session_limit() -> None:
+    """A training running past the session limit is stopped so the pod can end."""
+    while True:
+        if time.time() > SESSION_UNTIL and session["current"]:
+            stop_worker("time_limit")
+        time.sleep(10)
+
+
+def end_session() -> None:
+    stop_worker("cancelled")
+    current = session["current"]
+    if current:
+        upload_checkpoints(current, final=True)
     terminate_pod()
 
 
@@ -248,34 +336,54 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _query(self) -> dict[str, str]:
+        return {key: values[0] for key, values in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).items()}
+
+    def _session(self) -> dict:
+        now = time.time()
+        idle_ends = session["last_activity"] + IDLE_SECONDS if session["phase"] == "ready" and not queue else None
+        return {
+            **session, "started_at": started_at, "now": now, "until": SESSION_UNTIL, "idle_seconds": IDLE_SECONDS,
+            "idle_ends": idle_ends, "queue": list(queue), "gpu": gpu_sample,
+            "self_terminate": bool(os.environ.get("RUNPOD_API_KEY")), "upload_error": upload_state["error"],
+            "log_tail": log_tail(AGENT_LOG, 20),
+        }
+
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/health":
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/health":
             return self._send(200, {"ok": True})
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
-        if self.path.startswith("/status"):
-            metrics = read_json(RUN / "metrics.json", {}).get("metrics", [])
-            checkpoints = sorted(p.name for p in (RUN / "checkpoints").glob("model_*.pt"))
+        if path == "/session":
+            return self._send(200, self._session())
+        run_id = self._query().get("run", "")
+        if path == "/status":
+            spec = runs.get(run_id)
+            if not spec:
+                return self._send(404, {"error": "unknown run", "session": self._session()})
+            directory = RUNS / run_id
+            phase = spec["phase"]
             return self._send(200, {
-                **state,
-                "task": TASK, "iterations": ITERATIONS, "num_envs": NUM_ENVS,
-                "started_at": started_at, "deadline": deadline, "now": time.time(),
-                "linger_seconds": LINGER_SECONDS,
-                "status": read_json(RUN / "status.json", {}),
-                "metrics": metrics[-300:],
-                "checkpoints": checkpoints,
+                "phase": phase, "reason": spec["reason"], "finished_at": spec["finished_at"],
+                "task": spec["task"], "iterations": spec["iterations"], "num_envs": spec["num_envs"],
+                "started_at": spec["started_at"] or spec["queued_at"], "deadline": spec.get("deadline") or 0, "now": time.time(),
+                "linger_seconds": 0,
+                "status": read_json(directory / "status.json", {}),
+                "metrics": read_json(directory / "metrics.json", {}).get("metrics", [])[-300:],
+                "checkpoints": sorted(p.name for p in (directory / "checkpoints").glob("model_*.pt")),
                 "gpu": gpu_sample,
-                "log_tail": log_tail(),
-                "self_terminate": bool(os.environ.get("RUNPOD_API_KEY")),
-                "uploaded": sorted(uploaded),
+                "log_tail": log_tail(directory / "training.log") if phase != "queued" else log_tail(AGENT_LOG, 20),
+                "uploaded": sorted(uploaded.get(run_id, set())),
                 "upload_error": upload_state["error"],
+                "session": self._session(),
             })
-        if self.path.startswith("/checkpoints/"):
-            name = self.path.rsplit("/", 1)[-1]
-            path = RUN / "checkpoints" / name
-            if not name.startswith("model_") or not name.endswith(".pt") or "/" in name or not path.is_file():
+        if path.startswith("/checkpoints/"):
+            name = path.rsplit("/", 1)[-1]
+            file = RUNS / run_id / "checkpoints" / name
+            if not RUN_ID.match(run_id) or not name.startswith("model_") or not name.endswith(".pt") or not file.is_file():
                 return self._send(404, {"error": "not found"})
-            data = path.read_bytes()
+            data = file.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
@@ -287,11 +395,46 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
-        if self.path == "/cancel":
-            threading.Thread(target=stop_worker, args=("cancelled",), daemon=True).start()
+        path = urllib.parse.urlsplit(self.path).path
+        query = self._query()
+        if path == "/keepalive":
+            session["last_activity"] = max(session["last_activity"], time.time())
+            return self._send(200, self._session())
+        if path == "/run":
+            length = min(int(self.headers.get("Content-Length") or 0), 10000)
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+                run_id = str(body["id"])
+                spec = {
+                    "task": str(body["task"]), "iterations": int(body["iterations"]), "num_envs": int(body["num_envs"]),
+                    "seed": int(body.get("seed", 1)), "max_seconds": int(body["max_seconds"]), "name": str(body.get("name", "Cloud training"))[:80],
+                }
+            except (KeyError, TypeError, ValueError):
+                return self._send(400, {"error": "bad run"})
+            if not RUN_ID.match(run_id) or spec["task"] not in TASKS or not (1 <= spec["iterations"] <= 5000) \
+                    or not (1 <= spec["num_envs"] <= 4096) or not (60 <= spec["max_seconds"] <= 6 * 3600):
+                return self._send(400, {"error": "bad run"})
+            with lock:
+                if session["phase"] in {"ending", "failed"}:
+                    return self._send(409, {"error": "the session is ending"})
+                if run_id not in runs:
+                    runs[run_id] = {**spec, "phase": "queued", "reason": None, "queued_at": time.time(), "started_at": None, "finished_at": None}
+                    queue.append(run_id)
+                    session["last_activity"] = time.time()
+            return self._send(200, {"ok": True, "session": self._session()})
+        if path == "/cancel":
+            run_id = query.get("run", "")
+            with lock:
+                if run_id in queue:
+                    queue.remove(run_id)
+                    runs[run_id].update(phase="cancelled", finished_at=time.time())
+                    return self._send(200, {"ok": True})
+            if run_id and run_id == session["current"]:
+                threading.Thread(target=stop_worker, args=("cancelled",), daemon=True).start()
             return self._send(200, {"ok": True})
-        if self.path == "/terminate":
-            threading.Thread(target=lambda: (stop_worker("cancelled"), upload_checkpoints(final=True), terminate_pod()), daemon=True).start()
+        if path == "/terminate":
+            session["ending_reason"] = "ended by the user"
+            threading.Thread(target=end_session, daemon=True).start()
             return self._send(200, {"ok": True})
         return self._send(404, {"error": "not found"})
 
@@ -300,6 +443,7 @@ def main() -> None:
     threading.Thread(target=sample_gpu, daemon=True).start()
     threading.Thread(target=supervise, daemon=True).start()
     threading.Thread(target=upload_loop, daemon=True).start()
+    threading.Thread(target=guard_session_limit, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("JOB_PORT", "8000"))), Handler).serve_forever()
 
 
