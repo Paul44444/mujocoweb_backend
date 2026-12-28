@@ -169,6 +169,12 @@ class VisionFrankaCubeLiftEnvCfg_PLAY(VisionFrankaCubeLiftEnvCfg):
         # calibrated RGB estimate after every rendered simulation step.
 
 
+_NO_OBS_NORMALIZATION = (
+    {"actor_obs_normalization": False, "critic_obs_normalization": False}
+    if "actor_obs_normalization" in getattr(RslRlPpoActorCriticCfg, "__dataclass_fields__", {}) else {}
+)
+
+
 @configclass
 class VisionLiftCubePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24
@@ -177,8 +183,9 @@ class VisionLiftCubePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     experiment_name = "franka_lift_vision"
     policy = RslRlPpoActorCriticCfg(
         init_noise_std=1.0,
-        actor_obs_normalization=False,
-        critic_obs_normalization=False,
+        # Isaac Lab 2.2.0 (the RunPod image) has no per-network normalization switches;
+        # there normalization is off by default, so leaving them out means the same.
+        **_NO_OBS_NORMALIZATION,
         actor_hidden_dims=[256, 128, 64],
         critic_hidden_dims=[256, 128, 64],
         activation="elu",
