@@ -501,11 +501,12 @@ TOOLS = [
             "show_simulation {engine: isaaclab|mujoco, task}; play_checkpoint {task, checkpoint} (loads a trained policy into the live simulation); "
             "load_scene {name, assets: [{id, asset: box|sphere|cylinder|hammer|kuka_allegro, position, rotation, scale, color}], save: bool} (puts objects into the scene editor of the current engine); "
             "show_training {run} (opens the training panel at a run; RunPod runs as cloud-<job>); open_checkpoint_tree {run}; open_file {file_id, line} (code editor); "
+            "save_thumbnail {} (makes the picture shown right now the thumbnail of the shown task on the task board; a task without one also gets it by itself after a few seconds on the page); "
             "controls {filter} (lists the page's visible buttons, fields and menus with a ref); click {ref}; set {ref, value}; reload {}. "
             "Prefer the named actions; controls, click and set reach everything else on the page."
         ),
         "input_schema": {"type": "object", "required": ["action"], "properties": {
-            "action": {"type": "string", "enum": ["show_simulation", "play_checkpoint", "load_scene", "show_training", "open_checkpoint_tree", "open_file", "controls", "click", "set", "reload"]},
+            "action": {"type": "string", "enum": ["show_simulation", "play_checkpoint", "save_thumbnail", "load_scene", "show_training", "open_checkpoint_tree", "open_file", "controls", "click", "set", "reload"]},
             "args": {"type": "object"},
         }},
     },

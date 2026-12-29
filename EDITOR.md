@@ -1,9 +1,9 @@
 # Remote source editor
 
 The frontend at `mujocoweb.vercel.app` has a Code editor button. It connects
-to `/api/editor` on the currently selected backend. The editor is disabled
-unless `EDITOR_TOKEN` is set to at least 32 characters in the local, Git-ignored
-`.env`. The current token is stored there, not in the frontend or Git.
+to `/api/editor` on the currently selected backend. Saving needs the
+website's password, which the page asks for once per browser; there is no
+separate editor password.
 
 The editor allows only these five explicit files:
 
@@ -26,11 +26,10 @@ It refreshes every three seconds while open. It does not show Render logs or
 separate training jobs. `run-local.sh` uses unbuffered Python output so new
 prints appear promptly.
 
-**Security warning:** Anyone with the editor token can run arbitrary Python
+**Security warning:** Anyone with the website's password can run arbitrary Python
 as the `paul` user on this computer. A syntax check does not detect malicious
 code. There is no AI security gate, and one would not make this safe. Keep the
-token private, use a strong random token (not `hallo`), and rotate it if it
-leaks. The Render deployment should not have `EDITOR_TOKEN` configured.
+password private, long and hard to guess, and change it if it leaks.
 
 If the editor itself cannot load, restore a file manually from the backup
 directory and restart the service with

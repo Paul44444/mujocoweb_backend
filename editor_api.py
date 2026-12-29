@@ -1,6 +1,6 @@
-"""Authenticated, allowlisted source editor for the simulation web demo.
+"""Allowlisted source editor for the simulation web demo.
 
-This is intentionally disabled unless EDITOR_TOKEN is configured. Editing Python
+Reading is open; saving needs the website's password. Editing Python
 remains equivalent to running arbitrary code as the backend's OS user.
 """
 
@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
@@ -94,12 +93,9 @@ class SceneRequest(BaseModel):
 
 
 def _authorize(authorization: Optional[str]) -> None:
-    token = os.environ.get("EDITOR_TOKEN", "")
-    if len(token) < 32:
-        raise HTTPException(status_code=503, detail="Remote editor is not configured")
-    supplied = authorization[7:] if authorization and authorization.startswith("Bearer ") else ""
-    if not hmac.compare_digest(supplied, token):
-        raise HTTPException(status_code=401, detail="Invalid editor password", headers={"WWW-Authenticate": "Bearer"})
+    """Saving needs the website's password, like the assistant; there is no separate editor password."""
+    from builder_api import _require_password
+    _require_password(authorization)
 
 
 def _scene_path(name: str) -> Path:
