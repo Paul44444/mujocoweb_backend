@@ -88,6 +88,14 @@ class FrankaGearRodEnv(FactoryEnv):
         light = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light.func("/World/Light", light)
 
+    def _get_dones(self):
+        terminated, time_out = super()._get_dones()
+        if self.cfg.replay_after_s > 0.0:
+            # The live view has no time limit; start the next attempt by itself.
+            time_out = time_out | (self.episode_length_buf >= round(self.cfg.replay_after_s / self.step_dt))
+            terminated = time_out
+        return terminated, time_out
+
     def _get_rewards(self):
         reward = super()._get_rewards()
         # All environments reset together, so this is the last step of every episode.
@@ -108,6 +116,7 @@ class FrankaGearRodEnv(FactoryEnv):
 class FrankaGearRodEnvCfg(FactoryTaskGearMeshCfg):
     task = GearRod()
     episode_length_s = 10.0
+    replay_after_s: float = 0.0  # live view only, see _get_dones
 
 
 @configclass
@@ -116,6 +125,7 @@ class FrankaGearRodEnvCfg_PLAY(FrankaGearRodEnvCfg):
         super().__post_init__()
         self.scene.num_envs = 1
         self.scene.env_spacing = 2.5
+        self.replay_after_s = 12.0
 
 
 @configclass

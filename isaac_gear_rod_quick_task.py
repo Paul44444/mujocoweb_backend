@@ -77,6 +77,7 @@ class QuickGearRodEnvCfg_PLAY(QuickGearRodEnvCfg):
         super().__post_init__()
         self.scene.num_envs = 1
         self.scene.env_spacing = 2.5
+        self.replay_after_s = 4.0
 
 
 @configclass
