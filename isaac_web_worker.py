@@ -711,10 +711,12 @@ try:
             action[0, 7] = float(demo_state["gripper"])
             return action
 
-        def apply_camera_commands() -> None:
+        def apply_camera_commands() -> bool:
+            """Apply everything the page sent; True if there was something."""
             global inference_policy, policy_observations, checkpoint_id, checkpoint_path, simulation_paused, step, episode, pending_task
             camera_changed = False
-            for command_path in sorted(control_directory.glob("*.json")):
+            commands = sorted(control_directory.glob("*.json"))
+            for command_path in commands:
                 try:
                     command = json.loads(command_path.read_text(encoding="utf-8"))
                     command_type = command.get("type")
@@ -965,6 +967,7 @@ try:
                         pass
             if camera_changed:
                 update_camera_pose()
+            return bool(commands)
 
         update_camera_pose()
         atomic_json(
@@ -1024,10 +1027,19 @@ try:
         rewards = torch.zeros(1, dtype=torch.float32, device=env.unwrapped.device)
         terminated = torch.zeros(1, dtype=torch.bool, device=env.unwrapped.device)
         truncated = torch.zeros(1, dtype=torch.bool, device=env.unwrapped.device)
+        paused_images = 0
         with torch.inference_mode():
             while simulation_app.is_running() and not stopping and pending_task is None:
-                apply_camera_commands()
-                if not simulation_paused:
+                if apply_camera_commands():
+                    # RTX shows a change a few images later and then sharpens it.
+                    paused_images = 30
+                if simulation_paused:
+                    if paused_images and pending_task is None:
+                        # Only draws, for example from a new camera angle; physics stands still.
+                        paused_images -= 1
+                        env.unwrapped.sim.render()
+                        camera.update(float(env.unwrapped.step_dt), force_recompute=True)
+                else:
                     if demo_state["playback"] is not None:
                         index = int(demo_state["playback_index"])
                         if index < len(demo_state["playback"]):
