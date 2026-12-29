@@ -16,7 +16,7 @@ if marker not in source:
     raise RuntimeError("Isaac Lab train.py registration marker changed")
 source = source.replace(
     marker,
-    marker + "\nimport isaac_vision_task  # register web vision environments"
+    marker + "\nimport isaac_rsl_compat" + "\nimport isaac_vision_task  # register web vision environments"
     + "\nimport isaac_labware_task  # register web labware environments"
     + "\nimport isaac_rack_insert_task  # register additional upright insertion task"
     + (f"\nimport {os.environ['ISAAC_TASK_MODULE']}" if os.environ.get("ISAAC_TASK_MODULE") else ""),
@@ -72,14 +72,17 @@ if environment_marker not in source:
     raise RuntimeError("Isaac Lab train.py environment marker changed")
 source = source.replace(
     environment_marker,
-    """    demonstration_paths = json.loads(os.environ.get(\"ISAAC_DEMO_PATHS\", \"[]\"))
+    """    isaac_rsl_compat.finish(agent_cfg)
+    demonstration_paths = json.loads(os.environ.get(\"ISAAC_DEMO_PATHS\", \"[]\"))
     resume_payload = {}
     resume_demo_infos = {}
     if os.environ.get(\"ISAAC_RESUME_CHECKPOINT\"):
         resume_payload = torch.load(os.environ[\"ISAAC_RESUME_CHECKPOINT\"], map_location=\"cpu\", weights_only=False)
         resume_demo_infos = resume_payload.get(\"infos\") or {}
         if resume_demo_infos.get(\"demo_paths\"):
-            demonstration_paths = resume_demo_infos[\"demo_paths\"]
+            # Sent along to a rented GPU, the same demonstrations lie elsewhere: match them by name.
+            here = {Path(path).name: path for path in demonstration_paths}
+            demonstration_paths = [path if Path(path).is_file() else here.get(Path(path).name, path) for path in resume_demo_infos[\"demo_paths\"]]
             os.environ[\"ISAAC_DEMO_PATHS\"] = json.dumps(demonstration_paths)
         for path in demonstration_paths:
             if not Path(path).is_file():

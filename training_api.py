@@ -46,7 +46,7 @@ RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 # Checkpoints of rented GPUs are only ever fetched from the website's own storage.
 WEBSITE_GPU_API = "https://mujocoweb.vercel.app/api/gpu"
 CLOUD_JOB_PATTERN = re.compile(r"^[a-z0-9]{6,24}(?:-[0-9a-f]{6})?$")
-CLOUD_CHECKPOINT_PATTERN = re.compile(r"^model_\d+\.pt$")
+CLOUD_CHECKPOINT_PATTERN = re.compile(r"^model_(?:\d+|bc)\.pt$")
 CLOUD_PREFIX = "cloud-"
 MAX_CLOUD_CHECKPOINT = 32_000_000
 cloud_import_lock = threading.Lock()
@@ -72,12 +72,20 @@ class StartTrainingRequest(BaseModel):
     user: str = Field(default="Guest", min_length=1, max_length=32)
     name: Optional[str] = Field(default=None, max_length=48)
     iterations: int = Field(default=10, ge=1)
-    trajectories: int = Field(default=3, ge=1, le=8)
-    horizon: int = Field(default=200, ge=20, le=500)
+    trajectories: int = Field(default=3, ge=1)
+    horizon: int = Field(default=200, ge=20)
     seed: int = Field(default=123, ge=0, le=2_147_483_647)
     num_envs: Literal[16, 32, 64, 128, 256, 512, 1024, 2048, 4096] = 256
     resume_checkpoint: Optional[str] = Field(default=None, max_length=160)
     isaac_task: IsaacTaskId = "state"
+    demo_ids: List[str] = Field(default_factory=list, max_length=8)
+    bc_epochs: int = Field(default=200, ge=1, le=2000)
+
+
+class BundleRequest(BaseModel):
+    """What a training on a rented GPU starts from, besides its code."""
+    user: str = Field(default="Guest", min_length=1, max_length=32)
+    resume_checkpoint: Optional[str] = Field(default=None, max_length=160)
     demo_ids: List[str] = Field(default_factory=list, max_length=8)
     bc_epochs: int = Field(default=200, ge=1, le=2000)
 
@@ -165,6 +173,29 @@ def _run_display_name(run_directory: Path, config: Dict[str, object]) -> str:
 def _checkpoint_fits(run_task: str, task: str) -> bool:
     """Whether a policy trained on run_task can also drive task (same observations)."""
     return run_task == task or (task, run_task) in {("vision", "state"), ("labware", "labware_lift")}
+
+
+def _clean_user(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "-", name).strip("-")[:32] or "Guest"
+
+
+def _training_inputs(user: str, isaac_task: str, resume_checkpoint: Optional[str], demo_ids: List[str]):
+    """The checkpoint and demonstrations a training starts from, checked: (checkpoint path, demo ids, demo paths)."""
+    demo_paths = [_demonstration_path(demo_id, user, isaac_task) for demo_id in demo_ids]
+    if not resume_checkpoint:
+        return None, demo_ids, demo_paths
+    resume_path = _checkpoint_path(resume_checkpoint)
+    config = _read_json(resume_path.parent.parent / "config.json", {})
+    if not _checkpoint_fits(str(config.get("isaac_task") or "state"), isaac_task):
+        raise HTTPException(status_code=422, detail="The resume checkpoint is not observation-compatible with this Isaac task.")
+    demo_user = config.get("user", user)
+    saved = [demo_id if "/" in demo_id else f"{demo_user}/{demo_id}" for demo_id in config.get("demo_ids") or []]
+    if saved:
+        if demo_ids and set(demo_ids) != set(saved):
+            raise HTTPException(status_code=422, detail="Resume uses the checkpoint's original demonstrations; select the same demos or leave the demo selection empty.")
+        demo_ids = saved
+        demo_paths = [_demonstration_path(demo_id, demo_id.split("/", 1)[0], str(config.get("isaac_task") or "state")) for demo_id in saved]
+    return resume_path, demo_ids, demo_paths
 
 
 def _checkpoint_payloads(isaac_task: Optional[str] = None) -> List[Dict[str, object]]:
@@ -359,14 +390,13 @@ def list_training_runs(
 
 @router.get("/runs/index")
 def index_training_runs() -> Dict[str, object]:
-    """Every Isaac Lab run in one short record each (no curves), for searching beyond the newest ones."""
+    """Every training run in one short record each (no curves), for searching beyond the newest ones."""
     runs = []
     for path in sorted(RUNS_DIRECTORY.iterdir(), reverse=True) if RUNS_DIRECTORY.exists() else []:
         if not path.is_dir() or path.name.startswith(CLOUD_PREFIX):
             continue
         config = _read_json(path / "config.json", {})
-        if config.get("engine") != "isaaclab":
-            continue
+        engine = config.get("engine", "mujoco")
         status = _read_json(path / "status.json", {})
         metrics = _read_json(path / "metrics.json", {}).get("metrics", [])
         rewards = [item["reward_mean"] for item in metrics if item.get("reward_mean") is not None]
@@ -377,7 +407,7 @@ def index_training_runs() -> Dict[str, object]:
         runs.append({
             "id": path.name,
             "name": _run_display_name(path, config),
-            "task": config.get("isaac_task", "state"),
+            "task": "mujoco" if engine == "mujoco" else config.get("isaac_task", "state"),
             "status": state,
             "started_at": status.get("started_at"),
             "finished_at": status.get("finished_at") or status.get("cancelled_at"),
@@ -387,7 +417,7 @@ def index_training_runs() -> Dict[str, object]:
             "reward": rewards[-1] if rewards else None,
             "best_reward": max(rewards) if rewards else None,
             "value_loss": metrics[-1].get("vf_error_after") if metrics else None,
-            "checkpoints": len(list((path / "checkpoints").glob("model_*.pt"))),
+            "checkpoints": len(list((path / "checkpoints").glob("model_*.pt" if engine == "isaaclab" else "policy_*.pickle"))),
             "resumed": bool(config.get("resume_checkpoint")),
             "demonstrations": config.get("demonstrations"),
         })
@@ -454,6 +484,55 @@ def get_task_bundle(task: str) -> Dict[str, object]:
         return {"bundle": task_catalog.bundle(task, secret)}
     except ValueError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
+
+
+@router.post("/tasks/{task}/bundle")
+def make_task_bundle(task: str, request: BundleRequest) -> Dict[str, object]:
+    """The signed bundle of a task plus the checkpoint and demonstrations its training on a rented GPU starts from."""
+    entry = task_catalog.get(task)
+    if entry is None or not entry["trainable"]:
+        raise HTTPException(status_code=404, detail="Unknown or untrainable task.")
+    secret = _bundle_secret()
+    if secret is None:
+        raise HTTPException(status_code=503, detail="No RunPod key on this PC.")
+    resume_path, demo_ids, demo_paths = _training_inputs(_clean_user(request.user), task, request.resume_checkpoint, request.demo_ids)
+    extra: Dict[str, bytes] = {}
+    start: Dict[str, object] = {"resume_id": request.resume_checkpoint, "demo_ids": demo_ids, "bc_epochs": request.bc_epochs if demo_ids else 0,
+                                "resume": None, "demos": []}
+    if resume_path:
+        # The same layout as a run folder: the trainer reads the settings next to the checkpoint.
+        start["resume"] = f"cloud_input/resume/checkpoints/{resume_path.name}"
+        extra[start["resume"]] = resume_path.read_bytes()
+        extra["cloud_input/resume/config.json"] = json.dumps(_read_json(resume_path.parent.parent / "config.json", {})).encode("utf-8")
+    for path in demo_paths:
+        name = f"cloud_input/demos/{path.name}"
+        start["demos"].append(name)
+        extra[name] = path.read_bytes()
+        if path.with_suffix(".json").is_file():
+            extra[f"cloud_input/demos/{path.stem}.json"] = path.with_suffix(".json").read_bytes()
+    if extra:
+        extra["cloud_input/run.json"] = json.dumps(start).encode("utf-8")
+    try:
+        return {"bundle": task_catalog.bundle(task, secret, extra)}
+    except ValueError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+
+
+@router.get("/resumable")
+def list_resumable(isaac_task: IsaacTaskId = Query()) -> Dict[str, object]:
+    """Every run on this PC whose checkpoints a training of this task can continue, newest first."""
+    runs = []
+    for path in sorted(RUNS_DIRECTORY.iterdir(), reverse=True) if RUNS_DIRECTORY.exists() else []:
+        config = _read_json(path / "config.json", {}) if path.is_dir() and not path.name.startswith(CLOUD_PREFIX) else {}
+        task = str(config.get("isaac_task") or "state")
+        if config.get("engine") != "isaaclab" or not _checkpoint_fits(task, isaac_task):
+            continue
+        names = sorted((item.name for item in (path / "checkpoints").glob("model_*.pt") if CHECKPOINT_PATTERN.fullmatch(item.name)),
+                       key=lambda name: -1 if name == "model_bc.pt" else int(name[len("model_"):-len(".pt")]), reverse=True)
+        if names:
+            runs.append({"id": path.name, "name": _run_display_name(path, config), "task": task, "checkpoints": names, "demonstrations": len(config.get("demo_ids") or []),
+                         "started_at": _read_json(path / "status.json", {}).get("started_at")})
+    return {"runs": runs, "tasks": [task for task in task_catalog.catalog() if _checkpoint_fits(task, isaac_task)]}
 
 
 @router.get("/isaac-task")
@@ -627,7 +706,8 @@ def import_cloud_checkpoint(request: CloudCheckpointRequest) -> Dict[str, object
             if task_catalog.get(str(job.get("task"))) is None:
                 raise HTTPException(status_code=409, detail="This run's task does not exist on the home PC.")
             config = {"engine": "isaaclab", "source": "runpod", "name": f"{str(job.get('name'))[:60]} · RunPod", "user": "cloud",
-                      "isaac_task": job["task"], "iterations": job.get("iterations"), "num_envs": job.get("numEnvs")}
+                      "isaac_task": job["task"], "iterations": job.get("iterations"), "num_envs": job.get("numEnvs"),
+                      "demo_ids": [str(item) for item in job.get("demoIds") or []], "bc_epochs": job.get("bcEpochs") or 0}
         data = _website(f"checkpoint?{query}", MAX_CLOUD_CHECKPOINT)
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_json(run_directory / "config.json", config)
@@ -748,36 +828,10 @@ def start_training(request: StartTrainingRequest) -> Dict[str, object]:
     with manager_lock:
         if request.engine == "isaaclab" and not task_catalog.catalog()[request.isaac_task]["trainable"]:
             raise HTTPException(status_code=422, detail="This task has no learning objective (scene or reference controller), so there is nothing to train.")
-        if request.engine == "mujoco" and request.iterations > 25:
-            raise HTTPException(status_code=422, detail="MuJoCo web training is limited to 25 iterations per run.")
-        user = re.sub(r"[^A-Za-z0-9_-]", "-", request.user).strip("-")[:32] or "Guest"
-        if request.demo_ids and request.engine != "isaaclab":
-            raise HTTPException(status_code=422, detail="Demonstration warm-start currently supports Isaac Lab only.")
-        demo_paths = [
-            _demonstration_path(demo_id, user, request.isaac_task)
-            for demo_id in request.demo_ids
-        ]
-        resume_path = None
-        if request.resume_checkpoint:
-            if request.engine != "isaaclab":
-                raise HTTPException(status_code=422, detail="Checkpoint resume currently supports Isaac Lab only.")
-            resume_path = _checkpoint_path(request.resume_checkpoint)
-            resume_config = _read_json(resume_path.parent.parent / "config.json", {})
-            demo_user = resume_config.get("user", user)
-            saved_demo_ids = [demo_id if "/" in demo_id else f"{demo_user}/{demo_id}" for demo_id in resume_config.get("demo_ids", [])]
-            if saved_demo_ids:
-                if request.demo_ids and set(request.demo_ids) != set(saved_demo_ids):
-                    raise HTTPException(status_code=422, detail="Resume uses the checkpoint's original demonstrations; select the same demos or leave the demo selection empty.")
-                request.demo_ids = saved_demo_ids
-                demo_paths = [_demonstration_path(demo_id, demo_user, request.isaac_task) for demo_id in saved_demo_ids]
-            resume_task = resume_config.get("isaac_task", "state")
-            compatible = (
-                resume_task == request.isaac_task
-                or (request.isaac_task == "vision" and resume_task == "state")
-                or (request.isaac_task == "labware" and resume_task == "labware_lift")
-            )
-            if not compatible:
-                raise HTTPException(status_code=422, detail="The resume checkpoint is not observation-compatible with this Isaac task.")
+        user = _clean_user(request.user)
+        if request.engine != "isaaclab" and (request.demo_ids or request.resume_checkpoint):
+            raise HTTPException(status_code=422, detail="Demonstrations and continuing from a checkpoint are available for Isaac Lab tasks only.")
+        resume_path, request.demo_ids, demo_paths = _training_inputs(user, request.isaac_task, request.resume_checkpoint, request.demo_ids)
         active = _active_run()
         if active:
             raise HTTPException(status_code=409, detail=f"Training run {active['id']} is already active.")

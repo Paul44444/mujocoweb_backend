@@ -163,14 +163,27 @@ def curve(directory: Path, points: int, query: dict | None = None) -> list[dict]
     return [{key: item.get(key, 0) for key in ("iteration", "reward_mean", "vf_error_after", "seconds", "fps")} for item in metrics]
 
 
+def imitation(directory: Path) -> dict | None:
+    """Progress and results of learning from demonstrations; None for runs without."""
+    losses = read_json(directory / "metrics.json", {}).get("bc_metrics") or []
+    if len(losses) > 400:
+        losses = [losses[round(index * (len(losses) - 1) / 399)] for index in range(400)]
+    result = {"bc_metrics": losses, "bc_validation": read_json(directory / "bc_rollout_validation.json", {}),
+              "demo_ppo": read_json(directory / "demo_ppo_status.json", {})}
+    return result if any(result.values()) else None
+
+
 def upload_curve(run_id: str) -> None:
-    """Store the finished run's curve on the website, so it outlives this GPU."""
-    metrics = curve(RUNS / run_id, 5000)
-    if not UPLOAD_URL or not TOKEN or not metrics:
-        return
+    """Store the finished run's curves on the website, so they outlive this GPU."""
+    for name, content in (("metrics.json", curve(RUNS / run_id, 5000)), ("imitation.json", imitation(RUNS / run_id))):
+        if UPLOAD_URL and TOKEN and content:
+            upload_json(run_id, name, content)
+
+
+def upload_json(run_id: str, name: str, content) -> None:
     separator = "&" if "?" in UPLOAD_URL else "?"
-    request = urllib.request.Request(f"{UPLOAD_URL}{separator}run={urllib.parse.quote(run_id)}&name=metrics.json",
-                                     data=json.dumps(metrics).encode(), method="POST",
+    request = urllib.request.Request(f"{UPLOAD_URL}{separator}run={urllib.parse.quote(run_id)}&name={name}",
+                                     data=json.dumps(content).encode(), method="POST",
                                      headers={"Content-Type": "application/octet-stream", "x-job-token": TOKEN, "User-Agent": "mujocoweb-job-agent"})
     for _ in range(3):
         try:
@@ -178,7 +191,7 @@ def upload_curve(run_id: str) -> None:
                 response.read()
             return
         except Exception as exc:  # noqa: BLE001 - the website can still ask for it while the GPU is on
-            note(f"run {run_id}: curve upload failed: {type(exc).__name__}: {exc}")
+            note(f"run {run_id}: {name} upload failed: {type(exc).__name__}: {exc}")
             time.sleep(3)
 
 
@@ -193,7 +206,8 @@ def upload_checkpoints(run_id: str, final: bool = False) -> None:
         return
     with upload_lock:
         done = uploaded.setdefault(run_id, set())
-        number = lambda name: int(name[len("model_"):-len(".pt")])  # noqa: E731
+        # model_bc.pt (after imitating demonstrations, before PPO) counts as the start.
+        number = lambda name: -1 if name == "model_bc.pt" else int(name[len("model_"):-len(".pt")])  # noqa: E731
         ready = sorted((path for path in (RUNS / run_id / "checkpoints").glob("model_*.pt")
                         if final or time.time() - path.stat().st_mtime >= 5), key=lambda path: number(path.name))
         spacing = runs[run_id]["iterations"] / 40
@@ -201,7 +215,7 @@ def upload_checkpoints(run_id: str, final: bool = False) -> None:
         requested = [name for name in requested_checkpoints(run_id) if name not in kept]
         chosen, numbers = [RUNS / run_id / "checkpoints" / name for name in requested], [number(name) for name in done]
         for path in ready[-1:] + ready[:-1]:  # the newest first: it matters most if the GPU goes away
-            if path.name in done or path.name in requested or (path is not ready[-1] and any(abs(number(path.name) - other) < spacing for other in numbers)):
+            if path.name in done or path.name in requested or (path is not ready[-1] and path.name != "model_bc.pt" and any(abs(number(path.name) - other) < spacing for other in numbers)):
                 continue
             chosen.append(path)
             numbers.append(number(path.name))
@@ -315,9 +329,16 @@ def run_training(run_id: str) -> None:
             note(f"run {run_id}: could not install its files: {error}")
             spec.update(phase="failed", reason="task files could not be installed", finished_at=time.time())
             return
+    start_from = read_json(code / "cloud_input" / "run.json", {}) if code != CODE else {}
     deadline = time.time() + spec["max_seconds"]
     with (directory / "training.log").open("ab", buffering=0) as log_file:
         command = worker_command(directory, spec["task"], spec["iterations"], spec["num_envs"], spec["seed"], code)
+        if start_from.get("resume"):
+            command += ["--resume-checkpoint", str(code / start_from["resume"]), "--resume-checkpoint-id", str(start_from.get("resume_id"))]
+        for demo in start_from.get("demos") or []:
+            command += ["--demo-path", str(code / demo)]
+        if start_from.get("demos"):
+            command += ["--bc-epochs", str(int(start_from["bc_epochs"]) or 200)]
         log_file.write(f"[agent] {time.strftime('%H:%M:%S')} starting: {' '.join(command)}\n".encode())
         with lock:
             worker = subprocess.Popen(command, cwd=str(code), env=child_environment(), stdin=subprocess.DEVNULL,
@@ -433,7 +454,8 @@ class Handler(BaseHTTPRequestHandler):
         now = time.time()
         idle_ends = session["last_activity"] + IDLE_SECONDS if session["phase"] == "ready" and not queue else None
         return {
-            **session, "started_at": started_at, "now": now, "until": SESSION_UNTIL, "idle_seconds": IDLE_SECONDS,
+            **session, "features": ["start_from"],  # trainings can begin from a checkpoint or demonstrations
+            "started_at": started_at, "now": now, "until": SESSION_UNTIL, "idle_seconds": IDLE_SECONDS,
             "idle_ends": idle_ends, "queue": list(queue), "gpu": gpu_sample,
             "self_terminate": bool(os.environ.get("RUNPOD_API_KEY")), "upload_error": upload_state["error"],
             "log_tail": log_tail(AGENT_LOG, 20),
@@ -460,7 +482,7 @@ class Handler(BaseHTTPRequestHandler):
                 "started_at": spec["started_at"] or spec["queued_at"], "deadline": spec.get("deadline") or 0, "now": time.time(),
                 "linger_seconds": 0,
                 "status": read_json(directory / "status.json", {}),
-                "metrics": curve(directory, 1000, self._query()),
+                "metrics": curve(directory, 1000, self._query()), "imitation": imitation(directory),
                 "checkpoints": sorted(p.name for p in (directory / "checkpoints").glob("model_*.pt")),
                 "manual_checkpoints": requested_checkpoints(run_id),
                 "gpu": gpu_sample,

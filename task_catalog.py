@@ -159,14 +159,16 @@ def _published() -> Dict[str, str]:
     return result
 
 
-def bundle(task: str, secret: bytes) -> Optional[dict]:
+def bundle(task: str, secret: bytes, extra: Optional[Dict[str, bytes]] = None) -> Optional[dict]:
     """Files of a task that differ from the published code, signed for the website's GPU broker.
 
+    ``extra`` files (a checkpoint to continue, demonstrations) are always sent along.
     None when a pod already gets everything from the repository. The signature proves the
     code comes from this PC: nobody else can make a rented GPU run their files.
     """
     published = _published()
-    files, size = {}, 0
+    files = {name: base64.b64encode(data).decode("ascii") for name, data in (extra or {}).items()}
+    size = sum(len(data) for data in (extra or {}).values())
     for name in task_files(task):
         data = (ROOT / name).read_bytes()
         if published.get(name) == hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest():
@@ -176,7 +178,7 @@ def bundle(task: str, secret: bytes) -> Optional[dict]:
     if not files:
         return None
     if size > MAX_BUNDLE:
-        raise ValueError(f"The new files of this task are {size / 1e6:.1f} MB; more than 3 MB must be pushed to the repository first.")
+        raise ValueError(f"The new files of this task are {size / 1e6:.1f} MB; at most 3 MB can be sent along with a training.")
     payload = json.dumps({"task": task, "files": files, "created": int(time.time())}, sort_keys=True)
     return {"payload": payload, "signature": hmac.new(secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()}
 
