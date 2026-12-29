@@ -380,11 +380,14 @@ def browser(params: dict, context: Context, raw: bool = False):
     session["_browser"] = call
     if not raw:
         context.activity("Working on your page", action.replace("_", " "))
-    deadline = time.time() + BROWSER_SECONDS.get(action, 40)
+    began = time.time()
+    deadline = began + BROWSER_SECONDS.get(action, 40)
     try:
         while not call["answered"].wait(0.3):
             if context.stop.is_set():
                 raise ToolError("Stopped by the user.")
+            if session.get("inbox") and not raw and time.time() - began > 4:
+                return "The page is still working on it. The user sent a message: answer it first, then check the page."
             if time.time() > deadline or time.time() - session.get("_seen", 0) > 40:
                 raise ToolError("The page did not answer in time; it may have been closed or reloaded.")
     finally:
@@ -475,9 +478,9 @@ TOOLS = [
     },
     {
         "name": "wait",
-        "description": "Wait without cost until a training, a rented GPU or a task switch is finished, or a goal is reached. The page shows the user the progress and the remaining time. Returns the state with the reward curve and checkpoints. Returns early when the user writes. Call it again to keep waiting.",
+        "description": "Wait without cost until a training, a rented GPU or a task switch is finished, or a goal is reached. The page shows the user the progress and the remaining time. Returns the state with the reward curve and checkpoints. kind command waits for a bash command that is still running. Returns early when the user writes. Call it again to keep waiting.",
         "input_schema": {"type": "object", "required": ["kind"], "properties": {
-            "kind": {"type": "string", "enum": ["home_training", "runpod_training", "gpu", "simulation", "seconds"]},
+            "kind": {"type": "string", "enum": ["home_training", "runpod_training", "gpu", "simulation", "command", "seconds"]},
             "id": {"type": "string", "description": "Run id, RunPod job id or GPU session id"},
             "until_iteration": {"type": "integer"},
             "until_reward": {"type": "number"},

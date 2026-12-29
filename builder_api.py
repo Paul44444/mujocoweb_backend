@@ -300,6 +300,7 @@ class Shell:
 
     def __init__(self) -> None:
         self.process: Optional[subprocess.Popen] = None
+        self.pending: Optional[dict] = None  # the command that is running
 
     def _start(self) -> None:
         env = {key: value for key, value in os.environ.items() if key not in HIDDEN_ENV}
@@ -318,19 +319,31 @@ class Shell:
                 os.killpg(self.process.pid, signal.SIGKILL)
             except OSError:
                 pass
-        self.process = None
+        self.process = self.pending = None
 
-    def run(self, command: str, stop_event: threading.Event, progress: Callable[[str], None] = lambda line: None) -> str:
+    def run(self, command: str, stop_event: threading.Event, progress: Callable[[str], None] = lambda line: None,
+            message_waits: Callable[[], bool] = lambda: False) -> str:
+        if self.pending:
+            raise assistant_tools.ToolError("Not run: the previous command is still running in this shell. Get its result with wait, kind command, or end it with restart.")
         if not self.process or self.process.poll() is not None:
             self._start()
         marker = f"__BUILDER_DONE_{uuid.uuid4().hex}__"
         assert self.process and self.process.stdin and self.process.stdout
         self.process.stdin.write(f"{command}\nprintf '\\n{marker}%s\\n' \"$?\"\n".encode("utf-8"))
         self.process.stdin.flush()
-        output = b""
-        deadline = time.monotonic() + COMMAND_TIMEOUT
+        self.pending = {"marker": marker, "output": b"", "began": time.time(), "command": command, "deadline": time.monotonic() + COMMAND_TIMEOUT}
+        return self.follow(stop_event, progress, message_waits)
+
+    def follow(self, stop_event: threading.Event, progress: Callable[[str], None], message_waits: Callable[[], bool]) -> str:
+        """Wait for the running command. A message from the person ends the waiting, not the command."""
+        pending = self.pending
+        assert pending and self.process and self.process.stdout
+        marker, output, deadline = pending["marker"], pending["output"], pending["deadline"]
         fd = self.process.stdout.fileno()
         while True:
+            if message_waits() and time.time() - pending["began"] > 2:
+                pending["output"] = output
+                return output.decode("utf-8", "replace")[-1500:] + "\n[Still running; it goes on in the background. The user sent a message: answer it first. Afterwards get the result with wait, kind command.]"
             if stop_event.is_set():
                 self.close()
                 return _truncate(output.decode("utf-8", "replace")) + "\n[Stopped by the user; the shell was restarted.]"
@@ -351,6 +364,7 @@ class Shell:
             if match:
                 result = text[: match.start()].rstrip("\n")
                 code = int(match.group(1))
+                self.pending = None
                 return _truncate(result) + ("" if code == 0 else f"\n[exit code {code}]")
 
 
@@ -482,6 +496,10 @@ class Stopped(Exception):
     pass
 
 
+class NewMessage(Exception):
+    """The person wrote while Claude was still thinking: ask again with the message."""
+
+
 def _request(model: str, session: dict) -> dict:
     betas = ["compact-2026-01-12", "thinking-binding-controls-2026-08-01"]
     # Conversations outlive changes of the instructions above; reasoning tied to the older text is then dropped.
@@ -507,13 +525,22 @@ def _ask_model(client: anthropic.Anthropic, session: dict, model: str, stop: thr
     partial: Dict[int, str] = {}
     arrived: "queue.Queue[object]" = queue.Queue()
     request = _request(model, session)
+    given_up = threading.Event()
+    # Results of a mixed answer of page and web tools must stand alone; a message then waits one step.
+    last = session["messages"][-1]["content"]
+    may_add = isinstance(last, list) and not (last and last[-1].get("type") == "tool_result" and any(
+        block.get("type") == "server_tool_use" for block in session["messages"][-2]["content"]))
+
+    def message_first() -> bool:
+        # Only while nothing but thinking has arrived, so no written text or code is lost.
+        return bool(may_add and session.get("inbox")) and all(block.get("type") in {"thinking", "redacted_thinking"} for block in blocks.values())
 
     def read() -> None:
         # In its own thread, so that Stop works at once also while nothing arrives.
         try:
             with client.beta.messages.create(**request) as stream:
                 for event in stream:
-                    if stop.is_set():
+                    if stop.is_set() or given_up.is_set():
                         return
                     arrived.put(event.to_dict(warnings=False))
             arrived.put(None)
@@ -523,6 +550,8 @@ def _ask_model(client: anthropic.Anthropic, session: dict, model: str, stop: thr
     threading.Thread(target=read, daemon=True).start()
     try:
         while True:
+            if message_first():
+                raise NewMessage()
             try:
                 data = arrived.get(timeout=0.3)
             except queue.Empty:
@@ -558,6 +587,7 @@ def _ask_model(client: anthropic.Anthropic, session: dict, model: str, stop: thr
                 message.update({key: value for key, value in data.get("delta", {}).items() if value is not None})
                 message["usage"] = {**(message.get("usage") or {}), **{key: value for key, value in (data.get("usage") or {}).items() if value is not None}}
     finally:
+        given_up.set()
         session["_live"] = ""
     for index, text in partial.items():
         if not text:
@@ -661,6 +691,8 @@ class CodeAccess:
             self.context.activity("Waiting for another conversation", "Only one conversation can change files at a time.")
             if self.context.stop.is_set():
                 raise Stopped()
+            if self.session.get("inbox"):
+                raise assistant_tools.ToolError("Not run: another conversation is still changing files, and the user sent a message meanwhile. Answer it first, then try again.")
         self.held = self.session["_code"] = True
         self.context.activity("Saving a snapshot", "Both project folders are backed up before anything changes.", seconds=average_seconds.get("snapshot", 4))
         began = time.time()
@@ -687,6 +719,14 @@ def _restart_backend(session: dict) -> None:
     subprocess.Popen(["systemctl", "--user", "restart", "--no-block", "mujocoweb-backend.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _follow_command(session: dict, code: CodeAccess, context: assistant_tools.Context) -> str:
+    pending = code.shell.pending
+    if not pending:
+        raise assistant_tools.ToolError("No command is running.")
+    context.activity("Running a command on the PC", pending["command"].split("\n")[0][:160], since=pending["began"])
+    return code.shell.follow(context.stop, lambda line: session["_activity"].update(detail=line), lambda: bool(session.get("inbox")))
+
+
 def _use_tool(session: dict, block: dict, code: CodeAccess, context: assistant_tools.Context, resumed: bool) -> dict:
     name, params = block["name"], dict(block.get("input") or {})
     is_error = False
@@ -705,7 +745,9 @@ def _use_tool(session: dict, block: dict, code: CodeAccess, context: assistant_t
                 command = str(params.get("command", ""))
                 _event(session, "tool", tool="bash", detail=command)
                 context.activity("Running a command on the PC", command.split("\n")[0][:160])
-                output = code.shell.run(command, context.stop, lambda line: session["_activity"].update(detail=line))
+                output = code.shell.run(command, context.stop, lambda line: session["_activity"].update(detail=line), lambda: bool(session.get("inbox")))
+        elif name == "wait" and params.get("kind") == "command":
+            output = _follow_command(session, code, context)
         elif name == "str_replace_based_edit_tool":
             if params.get("command") != "view":
                 code.acquire()
@@ -720,7 +762,7 @@ def _use_tool(session: dict, block: dict, code: CodeAccess, context: assistant_t
             raise assistant_tools.ToolError("The backend did not restart.")
         elif name in assistant_tools.HANDLERS:
             _event(session, "tool", tool=name, detail=json.dumps(params, ensure_ascii=False)[:2000])
-            if name == "wait":
+            if name == "wait" and not code.shell.pending:
                 code.release()
             output = assistant_tools.HANDLERS[name](params, context)
         else:
@@ -737,6 +779,9 @@ def _use_tool(session: dict, block: dict, code: CodeAccess, context: assistant_t
 def _take_inbox(session: dict) -> List[dict]:
     with state_lock:
         waiting, session["inbox"] = session.get("inbox") or [], []
+    if waiting:
+        waiting[-1] += "\n\n<note>Sent while you were working. Answer this now, before any further tool call, in one or a few sentences the person can read on its own; then go on with the work unless the message changes it.</note>"
+        session["_unanswered"] = True
     return [{"type": "text", "text": text} for text in waiting]
 
 
@@ -773,6 +818,13 @@ def _run_agent(session: dict, resumed: bool = False) -> None:
                     messages.append({"role": "user", "content": waiting})
                 elif session.pop("go_on", False):
                     pass  # the model paused a long web search and continues from here
+                elif code.shell.pending:
+                    # It answered a message while its command goes on: the result still belongs to the work.
+                    output = _follow_command(session, code, context)
+                    if stop.is_set() or code.shell.pending:
+                        continue
+                    _event(session, "tool_result", text=output[-4_000:], error=False)
+                    messages.append({"role": "user", "content": [{"type": "text", "text": f"<note>Automatic, not from the person: the command that was still running has ended. Go on with the work.</note>\n{output or '(no output)'}"}]})
                 else:
                     with state_lock:
                         if session.get("inbox"):
@@ -785,6 +837,9 @@ def _run_agent(session: dict, resumed: bool = False) -> None:
             began = time.time()
             try:
                 answer = _ask_model(client, session, model, stop)
+            except NewMessage:
+                messages[-1]["content"] += _take_inbox(session)
+                continue
             except (anthropic.APIConnectionError, anthropic.InternalServerError, anthropic.RateLimitError, httpx.HTTPError) as exc:
                 failures += 1
                 if failures > 3:
@@ -798,13 +853,16 @@ def _run_agent(session: dict, resumed: bool = False) -> None:
             session["cost"] = round(session.get("cost", 0.0) + _cost(model, answer.get("usage") or {}), 4)
             for block in answer["content"]:
                 if block.get("type") == "thinking" and block.get("thinking", "").strip():
-                    _event(session, "thinking", text=block["thinking"])
+                    # Between tool calls the newer models' replies arrive as progress notes; an answer to the person is shown as one.
+                    answers = session.get("_unanswered") and model != "claude-haiku-5-5"
+                    _event(session, "text" if answers else "thinking", text=block["thinking"])
                 elif block.get("type") == "text" and block.get("text", "").strip():
                     _event(session, "text", text=block["text"])
                 elif block.get("type") == "server_tool_use":
                     _event(session, "tool", tool=block.get("name", "web_search"), detail=json.dumps(block.get("input") or {}, ensure_ascii=False))
                 elif block.get("type") == "compaction":
                     _event(session, "note", text="The conversation became long, so its older part was summarised.")
+            session["_unanswered"] = False
             reason = answer["stop_reason"]
             if reason == "refusal":
                 # A refused answer is not kept: nothing in it may run or be repeated.
@@ -986,6 +1044,7 @@ def get_session_events(session_id: str, after: int = -1, tab: str = "", authoriz
     return {
         "id": session_id, "title": session.get("title", ""), "running": session.get("running", False), "cost": session.get("cost", 0),
         "model": session.get("model"), "now": time.time(), "live": session.get("_live") or "", "activity": session.get("_activity"),
+        "message_waits": bool(session.get("inbox")),
         "events": session["events"][after + 1:],
         "browser": {"id": call["id"], "action": call["action"], "args": call["args"]} if call else None,
     }
