@@ -57,7 +57,11 @@ def main() -> None:
     signal.signal(signal.SIGTERM, stop_worker)
     signal.signal(signal.SIGINT, stop_worker)
 
+    def stored(path):
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
     config = {
+        **stored(run_directory / "config.json"),  # name and user chosen on the website
         "engine": "mujoco",
         "environment": "relocate-v1",
         "algorithm": "DAPG fine-tuning",
@@ -69,7 +73,7 @@ def main() -> None:
     }
     atomic_json(run_directory / "config.json", config)
     metrics = []
-    started_at = time.time()
+    started_at = stored(status_path).get("started_at") or time.time()
     atomic_json(status_path, {"status": "starting", "started_at": started_at, "iteration": 0})
 
     try:
