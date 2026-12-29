@@ -1,16 +1,12 @@
 """The website's assistant: a Claude agent that runs on this PC.
 
-Anyone can talk to it and have it do what a visitor can do by hand (see
-``assistant_tools.py``). Changing files and running commands needs the owner's
-sign-in: the owner chose a password once, and a browser then keeps a long-lived
-token. Before the first change of every run an automatic snapshot of both
+It can do everything on the website (see ``assistant_tools.py``), change files
+and run commands. That is why the website has one password: the same one as the
+AIbot website, asked once per browser, which then keeps a long-lived token.
+Before the first change of every run an automatic snapshot of both
 project folders goes to a separate backup repository, so any change can be
 restored from the website. A conversation keeps running while the page is
 closed and continues after a restart of the backend.
-
-Setting the first password is only possible while the file ``allow-setup``
-exists in the state directory (created from the PC); setting the password
-removes it. Delete ``auth.json`` and create ``allow-setup`` to reset.
 """
 
 from __future__ import annotations
@@ -40,8 +36,6 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 import assistant_tools
-from assistant_api import LOCAL_BLOCK_PATTERN, _check_rate_limit, _is_flagged
-from public_ai_quota import claim_public_ai_request
 
 
 router = APIRouter(prefix="/api/builder", tags=["builder"])
@@ -50,14 +44,14 @@ BACKEND_ROOT = Path(__file__).resolve().parent
 FRONTEND_ROOT = Path(os.environ.get("MUJOCOWEB_FRONTEND_ROOT", "/home/paul/WebstormProjects/mujocoweb"))
 STATE_DIR = Path(os.environ.get("BUILDER_STATE_DIR", str(Path.home() / ".local/share/mujocoweb-builder")))
 AUTH_FILE = STATE_DIR / "auth.json"
-SETUP_FILE = STATE_DIR / "allow-setup"
 SESSION_DIR = STATE_DIR / "sessions"
 BACKUP_DIR = STATE_DIR / "backups"
 
+# The website whose password is also this one's.
+PASSWORD_SITE = os.environ.get("MUJOCOWEB_PASSWORD_SITE", "https://aibot1-red.vercel.app")
+
 EFFORT = os.environ.get("BUILDER_EFFORT", "high")
 MAX_TOKENS = 64_000  # per answer; a whole environment file has to fit
-# Without sign-in, the existing public limit counts one request per message and one more per this many model calls.
-VISITOR_STEPS_PER_REQUEST = 10
 COMMAND_TIMEOUT = 1_800  # seconds; Isaac Lab tests can take many minutes
 MAX_TOOL_OUTPUT = 30_000  # characters returned to the model per tool call
 
@@ -81,7 +75,7 @@ login_attempts: Dict[str, deque] = defaultdict(deque)
 
 
 # ---------------------------------------------------------------------------
-# Password and sign-in
+# The website's password
 
 def _hash_password(password: str, salt: bytes) -> str:
     return hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1).hex()
@@ -108,7 +102,7 @@ def _write_auth(data: dict) -> None:
 def _new_token(auth: dict) -> str:
     token = secrets.token_urlsafe(32)
     auth.setdefault("tokens", []).append(_token_hash(token))
-    auth["tokens"] = auth["tokens"][-20:]
+    auth["tokens"] = auth["tokens"][-500:]
     return token
 
 
@@ -120,9 +114,9 @@ def _authorized(authorization: Optional[str]) -> bool:
     return any(hmac.compare_digest(supplied, known) for known in auth.get("tokens", []))
 
 
-def _require_owner(authorization: Optional[str]) -> None:
+def _require_password(authorization: Optional[str]) -> None:
     if not _authorized(authorization):
-        raise HTTPException(status_code=401, detail="Please sign in.")
+        raise HTTPException(status_code=401, detail="Please enter the website's password.")
 
 
 def _client_id(request: Request) -> str:
@@ -147,44 +141,36 @@ class PasswordRequest(BaseModel):
 
 @router.get("/status")
 def builder_status(authorization: Optional[str] = Header(default=None)) -> dict:
-    auth = _read_auth()
     return {
-        "configured": bool(auth),
-        "setup_open": not auth and SETUP_FILE.exists(),
         "signed_in": _authorized(authorization),
         "claude_ready": bool(os.environ.get("ANTHROPIC_API_KEY")),
         "changing_files": bool(_code_session_id()),
     }
 
 
-@router.post("/setup")
-def setup_password(body: PasswordRequest, request: Request) -> dict:
-    _limit_login(request)
-    with state_lock:
-        if _read_auth() or not SETUP_FILE.exists():
-            raise HTTPException(status_code=403, detail="A password has already been set.")
-        if len(body.password) < 8:
-            raise HTTPException(status_code=400, detail="Please use at least 8 characters.")
-        salt = secrets.token_bytes(16)
-        auth = {"salt": salt.hex(), "hash": _hash_password(body.password, salt), "tokens": []}
-        token = _new_token(auth)
-        _write_auth(auth)
-        if SETUP_FILE.exists():
-            SETUP_FILE.unlink()
-    return {"token": token}
+def _password_site_accepts(password: str) -> bool:
+    """Asks the AIbot website; an empty calendar change only reads there."""
+    try:
+        answer = httpx.post(f"{PASSWORD_SITE}/api/brain", json={"task": "sync", "op": "calendar", "password": password}, timeout=15)
+        return answer.status_code == 200 and answer.json().get("configured") is True
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return False
 
 
 @router.post("/login")
 def login(body: PasswordRequest, request: Request) -> dict:
     _limit_login(request)
+    auth = _read_auth()
+    known = bool(auth) and hmac.compare_digest(_hash_password(body.password, bytes.fromhex(auth["salt"])), auth["hash"])
+    if not known and not _password_site_accepts(body.password):
+        time.sleep(1.0)
+        raise HTTPException(status_code=401, detail="That password is not correct.")
     with state_lock:
-        auth = _read_auth()
-        if not auth:
-            raise HTTPException(status_code=403, detail="No password has been set yet.")
-        expected = auth["hash"]
-        if not hmac.compare_digest(_hash_password(body.password, bytes.fromhex(auth["salt"])), expected):
-            time.sleep(1.0)
-            raise HTTPException(status_code=401, detail="That password is not correct.")
+        auth = _read_auth() or {"tokens": []}
+        if not known:
+            # From now on it is checked here, also while the other website is not reachable.
+            salt = secrets.token_bytes(16)
+            auth.update(salt=salt.hex(), hash=_hash_password(body.password, salt))
         token = _new_token(auth)
         _write_auth(auth)
     return {"token": token}
@@ -272,13 +258,13 @@ class RestoreRequest(BaseModel):
 
 @router.get("/snapshots")
 def get_snapshots(authorization: Optional[str] = Header(default=None)) -> dict:
-    _require_owner(authorization)
+    _require_password(authorization)
     return {"snapshots": list_snapshots()}
 
 
 @router.post("/snapshots")
 def post_snapshot(body: SnapshotRequest, authorization: Optional[str] = Header(default=None)) -> dict:
-    _require_owner(authorization)
+    _require_password(authorization)
     with run_lock:
         created = create_snapshot(body.label or "Manual snapshot")
     return {"created": created, "snapshots": list_snapshots()}
@@ -287,7 +273,7 @@ def post_snapshot(body: SnapshotRequest, authorization: Optional[str] = Header(d
 @router.post("/snapshots/restore")
 def restore_snapshot(body: RestoreRequest, authorization: Optional[str] = Header(default=None)) -> dict:
     """Bring the folder's files back to a snapshot. Files created later are kept; the current state is saved first."""
-    _require_owner(authorization)
+    _require_password(authorization)
     if _code_session_id():
         raise HTTPException(status_code=409, detail="The assistant is changing files right now. Stop it first.")
     with run_lock:
@@ -420,8 +406,7 @@ def text_editor(params: dict) -> str:
 
 CODE_TOOLS = {"bash", "str_replace_based_edit_tool", "restart_backend"}
 # The tool list and the system prompt never change within a conversation: that
-# keeps the prompt cache and the model's own reasoning valid. What needs the
-# owner's sign-in is checked when a tool is used, not by leaving it out here.
+# keeps the prompt cache and the model's own reasoning valid.
 TOOLS = [
     *assistant_tools.TOOLS,
     {"type": "bash_20250124", "name": "bash"},
@@ -448,7 +433,7 @@ Do what is asked from start to finish with your tools instead of explaining how 
 - When a wait is long, use wait: it costs nothing while it runs, the page shows the progress, and you keep working even if the person closes the page.
 
 # Building tasks and changing code
-bash, the file editor and restart_backend run on the PC with the rights of its owner, so they need the owner's sign-in, once per browser. Every message tells you whether the person is signed in. If they are not and the request needs code, first look around with read_code, tell them in one or two sentences what you will build, and then call bash: the page then shows a sign-in field, and you continue after they signed in. Never ask for the password in the chat.
+bash, the file editor and restart_backend run on the PC with the rights of its owner. Everyone who reaches you has entered the website's password, so you may use all of it; there is no further sign-in.
 - Backend: {BACKEND_ROOT} (git remote mujocoweb_backend; the shell starts here). Every Isaac Lab task is one entry of the catalog in task_catalog.py: isaac_<id>_task.py plus tasks/<id>.json (fields are explained at the top of task_catalog.py; train_env and experiment make it trainable). That alone puts it on the website's board, into the live view, into training here and on RunPod, and into the code editor, without a restart or a push. Never add task ids to lists in other files. Read CELL_LAB.md and similar isaac_*_task.py / isaac_*_controller.py / test_*.py files first and reuse proven robots, assets and controllers.
 - Website: {FRONTEND_ROOT} (Vite and TypeScript, deployed by Vercel on push to main). SIMULATION_SCOPE.md describes the simulation files.
 - Python: Isaac Lab uses /home/paul/miniconda3/envs/env_isaaclab1/bin/python (Isaac Lab in /home/paul/IsaacLab), the backend /home/paul/miniconda3/envs/dapg38/bin/python (3.8). 3D model library: /home/paul/Desktop/3Dmodels, read-only.
@@ -605,8 +590,7 @@ def _explain(exc: Exception) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Sessions. A conversation started without sign-in belongs to whoever knows its
-# random id; once the owner has signed in, it can only be opened with the token.
+# Sessions
 
 run_lock = threading.Lock()  # held while files may change: one conversation at a time
 sessions: Dict[str, dict] = {}
@@ -629,10 +613,6 @@ def _save_session(session: dict) -> None:
         tmp.replace(path)
 
 
-def _is_owner(session: dict) -> bool:
-    return bool(session.get("owner", True))  # conversations of the earlier Builder were all the owner's
-
-
 def _load_session(session_id: str) -> dict:
     if not re.fullmatch(r"[0-9a-f]{32}", session_id):
         raise HTTPException(status_code=404, detail="Unknown conversation.")
@@ -649,10 +629,8 @@ def _load_session(session_id: str) -> dict:
 
 
 def _open_session(session_id: str, authorization: Optional[str]) -> dict:
-    session = _load_session(session_id)
-    if _is_owner(session):
-        _require_owner(authorization)
-    return session
+    _require_password(authorization)
+    return _load_session(session_id)
 
 
 def _code_session_id() -> Optional[str]:
@@ -714,11 +692,6 @@ def _use_tool(session: dict, block: dict, code: CodeAccess, context: assistant_t
     is_error = False
     output: assistant_tools.Output
     try:
-        if name in CODE_TOOLS and not _is_owner(session):
-            session["needs_sign_in"] = True
-            raise assistant_tools.ToolError(
-                "This needs the owner's sign-in. The page now shows a sign-in field below your message. Tell the person in one or two sentences what you will do "
-                "after they signed in, then end your turn; you continue as soon as they have. If they cannot sign in, offer what is possible without it.")
         if resumed and name == "restart_backend":
             output = "The backend was restarted and is running again."
         elif resumed and name not in {"wait", "look", "read_code"}:
@@ -757,8 +730,7 @@ def _use_tool(session: dict, block: dict, code: CodeAccess, context: assistant_t
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         output, is_error = f"Error: {type(exc).__name__}: {exc}", True
     shown = output if isinstance(output, str) else " ".join(item.get("text", "[picture]") for item in output)
-    if name not in CODE_TOOLS or _is_owner(session):
-        _event(session, "tool_result", text=shown[-4_000:], error=is_error)
+    _event(session, "tool_result", text=shown[-4_000:], error=is_error)
     return {"type": "tool_result", "tool_use_id": block["id"], "content": output or "(no output)", "is_error": is_error}
 
 
@@ -774,7 +746,7 @@ def _run_agent(session: dict, resumed: bool = False) -> None:
     code = CodeAccess(session, context, session.get("title", ""))
     client = anthropic.Anthropic(timeout=900.0)
     messages = session["messages"]
-    failures = steps = 0
+    failures = 0
     try:
         while not stop.is_set():
             last = messages[-1] if messages else {"role": "user", "content": ""}
@@ -808,10 +780,6 @@ def _run_agent(session: dict, resumed: bool = False) -> None:
                         session["running"] = False
                     break
             resumed = False
-            if not _is_owner(session):
-                steps += 1
-                if steps % VISITOR_STEPS_PER_REQUEST == 0:
-                    claim_public_ai_request("assistant-agent")
             model = session["model"]
             context.activity("Claude is thinking", MODELS[model]["label"], seconds=average_seconds.get(model))
             began = time.time()
@@ -858,9 +826,6 @@ def _run_agent(session: dict, resumed: bool = False) -> None:
             _save_session(session)
     except Stopped:
         pass
-    except HTTPException as exc:  # the public daily limit
-        _event(session, "error", text=f"{exc.detail} Signing in as the owner removes this limit.")
-        session["needs_sign_in"] = True
     except (anthropic.AnthropicError, httpx.HTTPError) as exc:
         print(f"Assistant: {type(exc).__name__}: {exc}", flush=True)
         _event(session, "error", text=_explain(exc))
@@ -907,7 +872,8 @@ def resume_sessions() -> None:
     """Conversations that were working when the backend went down go on by themselves."""
     def work() -> None:
         time.sleep(3)  # the API they use has to answer first
-        for path in SESSION_DIR.glob("*.json"):
+        # The complete list first: saving a file while going through the folder can make it appear twice.
+        for path in list(SESSION_DIR.glob("*.json")):
             try:
                 if path.stat().st_mtime < time.time() - 86_400:
                     continue
@@ -915,6 +881,8 @@ def resume_sessions() -> None:
                 if not stored.get("running") or not stored.get("messages"):
                     continue
                 session = _load_session(stored["id"])
+                if session["running"]:
+                    continue
                 # Without any progress between two restarts something is wrong: do not loop.
                 if session.get("resumed_at") == len(session["messages"]):
                     session["resumed_at"] = None
@@ -937,47 +905,33 @@ class RunRequest(BaseModel):
     page: Dict[str, str] = Field(default_factory=dict, max_length=12)  # what the person has open
 
 
-def _with_page(body: RunRequest, signed_in: bool) -> str:
-    facts = [f"signed in: {'yes' if signed_in else 'no'}", time.strftime("time: %Y-%m-%d %H:%M")]
+def _with_page(body: RunRequest) -> str:
+    facts = [time.strftime("time: %Y-%m-%d %H:%M")]
     facts += [f"{re.sub(r'[^a-z ]', '', key)[:30]}: {' '.join(value.split())[:200]}" for key, value in body.page.items() if value]
     return f"{body.prompt}\n\n<page>\n" + "\n".join(facts).replace("<", "‹") + "\n</page>"
 
 
 @router.post("/run")
-def start_run(body: RunRequest, request: Request, authorization: Optional[str] = Header(default=None)) -> dict:
+def start_run(body: RunRequest, authorization: Optional[str] = Header(default=None)) -> dict:
     """Send a message: starts or continues a conversation, or reaches it while it is working."""
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise HTTPException(status_code=503, detail="Claude is not configured on the simulation PC (ANTHROPIC_API_KEY).")
-    signed_in = _authorized(authorization)
-    session = _open_session(body.session_id, authorization) if body.session_id else None
-    if not signed_in:
-        if LOCAL_BLOCK_PATTERN.search(body.prompt):
-            raise HTTPException(status_code=400, detail="This request cannot be processed by the public assistant.")
-        _check_rate_limit(request)
-        claim_public_ai_request("assistant-agent")
-        try:
-            flagged = _is_flagged(body.prompt)
-        except (RuntimeError, OSError):
-            flagged = False  # that extra check is unavailable; Claude's own checks still apply
-        if flagged:
-            raise HTTPException(status_code=400, detail="This request was blocked by the safety check.")
+    _require_password(authorization)
+    session = _load_session(body.session_id) if body.session_id else None
     if session is None:
         session = {
             "id": uuid.uuid4().hex, "title": body.prompt.strip().splitlines()[0][:80], "created": time.time(),
-            "updated": time.time(), "messages": [], "events": [], "cost": 0.0, "running": False, "owner": signed_in,
+            "updated": time.time(), "messages": [], "events": [], "cost": 0.0, "running": False,
         }
         with sessions_lock:
             sessions[session["id"]] = session
-    if signed_in:
-        session["owner"] = True
-        session["needs_sign_in"] = False
     if body.model in MODELS:
         session["model"] = body.model
     if session.get("model") not in MODELS:
         session["model"] = DEFAULT_MODEL
     session["user_name"] = re.sub(r"[^A-Za-z0-9 _-]", "", body.page.get("user", ""))[:32].strip() or "Guest"
     _event(session, "user", text=body.prompt)
-    text = _with_page(body, signed_in)
+    text = _with_page(body)
     with state_lock:
         if session["running"]:
             session["inbox"] = [*(session.get("inbox") or []), text]
@@ -995,8 +949,8 @@ def get_models() -> dict:
 
 @router.get("/sessions")
 def get_sessions(authorization: Optional[str] = Header(default=None)) -> dict:
-    """The owner's conversations. Visitors' browsers remember their own ids."""
-    _require_owner(authorization)
+    """All conversations, newest first."""
+    _require_password(authorization)
     stamps = []
     for path in SESSION_DIR.glob("*.json"):
         try:
@@ -1011,10 +965,9 @@ def get_sessions(authorization: Optional[str] = Header(default=None)) -> dict:
                 data = json.loads(path.read_text())
             except (OSError, ValueError):
                 continue
-            known = (stamp, _is_owner(data), {"id": data["id"], "title": data.get("title", ""), "updated": data.get("updated", 0), "cost": data.get("cost", 0)})
+            known = (stamp, {"id": data["id"], "title": data.get("title", ""), "updated": data.get("updated", 0), "cost": data.get("cost", 0)})
             summaries[path.stem] = known
-        if known[1]:
-            found.append({**known[2], "running": bool(sessions.get(path.stem, {}).get("running"))})
+        found.append({**known[1], "running": bool(sessions.get(path.stem, {}).get("running"))})
         if len(found) >= 40:
             break
     return {"sessions": found}
@@ -1033,7 +986,7 @@ def get_session_events(session_id: str, after: int = -1, tab: str = "", authoriz
     return {
         "id": session_id, "title": session.get("title", ""), "running": session.get("running", False), "cost": session.get("cost", 0),
         "model": session.get("model"), "now": time.time(), "live": session.get("_live") or "", "activity": session.get("_activity"),
-        "sign_in": bool(session.get("needs_sign_in")), "events": session["events"][after + 1:],
+        "events": session["events"][after + 1:],
         "browser": {"id": call["id"], "action": call["action"], "args": call["args"]} if call else None,
     }
 
@@ -1069,7 +1022,7 @@ def stop_session(session_id: str, authorization: Optional[str] = Header(default=
 @router.post("/restart-backend")
 def restart_backend(authorization: Optional[str] = Header(default=None)) -> dict:
     """Restart the web backend shortly after answering, so backend code changes take effect."""
-    _require_owner(authorization)
+    _require_password(authorization)
     if _code_session_id():
         raise HTTPException(status_code=409, detail="Please wait until the assistant has finished changing files, or stop it first.")
     subprocess.Popen(

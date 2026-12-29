@@ -2,8 +2,7 @@
 
 Everything here is something any visitor can also do by hand on the website:
 the same API endpoints with the same rules (budget, access, validation) and
-the same page. Writing files and running commands is in ``builder_api.py`` and
-needs the owner's sign-in there.
+the same page. Writing files and running commands is in ``builder_api.py``.
 """
 
 from __future__ import annotations
@@ -512,7 +511,7 @@ TOOLS = [
     },
     {
         "name": "read_code",
-        "description": "Read the project's source code without sign-in. search: a regular expression over both repositories. path: a file such as backend/isaac_quick_cartpole_task.py or website/src/main.ts. Neither: the list of files.",
+        "description": "Read the project's source code. search: a regular expression over both repositories. path: a file such as backend/isaac_quick_cartpole_task.py or website/src/main.ts. Neither: the list of files.",
         "input_schema": {"type": "object", "properties": {
             "search": {"type": "string"}, "path": {"type": "string"}, "first_line": {"type": "integer"}, "last_line": {"type": "integer"},
         }},
