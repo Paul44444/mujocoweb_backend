@@ -299,7 +299,18 @@ try:
             effective_task = entry["play_env"]
         else:
             effective_task = "Isaac-Lift-Cube-Franka-Play-v0" if checkpoint_id else args.task
-        env_cfg = parse_env_cfg(effective_task, device=args.device, num_envs=1)
+        # A single robot with many solver iterations runs several times faster on
+        # the CPU. Only tasks that ask for it: contacts can differ from training.
+        live_device = (task_catalog.get(task_mode) or {}).get("live_device") or args.device
+        env_cfg = parse_env_cfg(effective_task, device=live_device, num_envs=1)
+        # Isaac Lab renders after every physics step by default (8 images per
+        # action in the Factory tasks). Render only what is shown, about 30
+        # images per simulated second.
+        images_per_step = 1
+        if env_cfg.sim.render_interval < env_cfg.decimation:
+            wanted = max(1, round(env_cfg.sim.dt * env_cfg.decimation * 30.0))
+            images_per_step = next(n for n in range(min(wanted, env_cfg.decimation), 0, -1) if env_cfg.decimation % n == 0)
+            env_cfg.sim.render_interval = env_cfg.decimation // images_per_step
         env_cfg.seed = 42
         # The public viewer is an interactive session, not a fixed-horizon RL
         # rollout. It ends only through an explicit reset (apart from physical
@@ -988,6 +999,28 @@ try:
                 pass
             return training_is_active[0]
 
+        def publish_frame() -> None:
+            frame = env.unwrapped.scene["web_camera"].data.output["rgb"][0].detach().cpu().numpy()
+            image_path = frame_path.with_suffix(".jpg.next")
+            Image.fromarray(np.asarray(frame, dtype=np.uint8)).save(
+                image_path,
+                format="JPEG",
+                quality=max(50, min(95, args.jpeg_quality)),
+            )
+            os.replace(image_path, frame_path)
+
+        if images_per_step > 1:
+            # Also show the images in the middle of a long action, so the
+            # movement looks smooth. The last one is published by the loop.
+            render_simulation = env.unwrapped.sim.render
+
+            def render_and_publish(*render_args, **render_kwargs):
+                render_simulation(*render_args, **render_kwargs)
+                if env.unwrapped._sim_step_counter % env.unwrapped.cfg.decimation:
+                    publish_frame()
+
+            env.unwrapped.sim.render = render_and_publish
+
         rewards = torch.zeros(1, dtype=torch.float32, device=env.unwrapped.device)
         terminated = torch.zeros(1, dtype=torch.bool, device=env.unwrapped.device)
         truncated = torch.zeros(1, dtype=torch.bool, device=env.unwrapped.device)
@@ -1046,20 +1079,7 @@ try:
                         policy_observations = step_observations.get("policy") if isinstance(step_observations, dict) else step_observations
                         policy_observations = apply_vision_estimate(policy_observations)
 
-                frame = (
-                    env.unwrapped.scene["web_camera"]
-                    .data.output["rgb"][0]
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-                image_path = frame_path.with_suffix(".jpg.next")
-                Image.fromarray(np.asarray(frame, dtype=np.uint8)).save(
-                    image_path,
-                    format="JPEG",
-                    quality=max(50, min(95, args.jpeg_quality)),
-                )
-                os.replace(image_path, frame_path)
+                publish_frame()
                 if task_mode in {"vision", "rack_vision"} and step % 3 == 0:
                     vision_frame = (
                         env.unwrapped.scene["rack_camera_a" if task_mode == "rack_vision" else "vision_camera"]
@@ -1122,7 +1142,7 @@ try:
                 notify_service("READY=1\nWATCHDOG=1")
                 now = time.monotonic()
                 frame_rate = args.training_max_fps if refresh_training_activity(now) else args.max_fps
-                frame_period = 1.0 / max(1.0, frame_rate)
+                frame_period = images_per_step / max(1.0, frame_rate)
                 next_frame_at = max(next_frame_at + frame_period, now)
                 remaining = next_frame_at - time.monotonic()
                 if remaining > 0.0:

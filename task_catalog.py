@@ -21,6 +21,7 @@ Description fields (all optional except ``play_env``):
   iterations, envs         suggested training size
   synchronized_episodes    true when all environments must reset together
   camera                   {"target": [x, y, z], "orbit": [azimuth, elevation, distance]}
+  live_device              "cpu": physics of the live simulation on the CPU (one robot, many solver steps)
   files                    further files or folders the task needs (relative paths)
 """
 

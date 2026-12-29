@@ -13,5 +13,6 @@
   "synchronized_episodes": true,
   "iterations": 200,
   "envs": 128,
+  "live_device": "cpu",
   "camera": {"target": [0.6, 0.0, 0.06], "orbit": [55.0, 24.0, 0.8]}
 }
