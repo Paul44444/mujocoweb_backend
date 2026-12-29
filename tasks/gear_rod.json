@@ -1,0 +1,17 @@
+{
+  "order": 66,
+  "title": "Gear → rod",
+  "name": "Franka Gear onto Rod",
+  "detail": "Put a gear with a 10 mm hole onto a 9.5 mm rod",
+  "row": "Franka · Assembly",
+  "based_on": "Peg → hole",
+  "tags": ["PPO", "LSTM"],
+  "module": "isaac_gear_rod_task",
+  "play_env": "Isaac-Franka-Gear-Rod-Play-v0",
+  "train_env": "Isaac-Franka-Gear-Rod-v0",
+  "experiment": "franka_gear_rod",
+  "synchronized_episodes": true,
+  "iterations": 200,
+  "envs": 128,
+  "camera": {"target": [0.6, 0.0, 0.06], "orbit": [55.0, 24.0, 0.8]}
+}

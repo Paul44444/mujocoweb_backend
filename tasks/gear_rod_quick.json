@@ -1,0 +1,17 @@
+{
+  "order": 67,
+  "title": "Gear → rod · 5 min",
+  "name": "Franka Gear onto Rod (quick)",
+  "detail": "Easier version that trains in about 5 minutes: the gear starts just above the rod",
+  "row": "Franka · Assembly",
+  "based_on": "Gear → rod",
+  "tags": ["PPO", "MLP"],
+  "module": "isaac_gear_rod_quick_task",
+  "play_env": "Isaac-Franka-Gear-Rod-Quick-Play-v0",
+  "train_env": "Isaac-Franka-Gear-Rod-Quick-v0",
+  "experiment": "franka_gear_rod_quick",
+  "synchronized_episodes": true,
+  "iterations": 18,
+  "envs": 256,
+  "camera": {"target": [0.6, 0.0, 0.06], "orbit": [55.0, 24.0, 0.8]}
+}
