@@ -357,6 +357,43 @@ def list_training_runs(
     return {"runs": runs[:20], "active_run": active}
 
 
+@router.get("/runs/index")
+def index_training_runs() -> Dict[str, object]:
+    """Every Isaac Lab run in one short record each (no curves), for searching beyond the newest ones."""
+    runs = []
+    for path in sorted(RUNS_DIRECTORY.iterdir(), reverse=True) if RUNS_DIRECTORY.exists() else []:
+        if not path.is_dir() or path.name.startswith(CLOUD_PREFIX):
+            continue
+        config = _read_json(path / "config.json", {})
+        if config.get("engine") != "isaaclab":
+            continue
+        status = _read_json(path / "status.json", {})
+        metrics = _read_json(path / "metrics.json", {}).get("metrics", [])
+        rewards = [item["reward_mean"] for item in metrics if item.get("reward_mean") is not None]
+        state = status.get("status", "unknown")
+        pid = int(_read_json(path / "process.json", {}).get("pid", 0) or 0)
+        if (state in {"starting", "training", "paused"} and pid and not _is_alive(pid)) or (state == "completed" and not metrics):
+            state = "failed"  # same reading as in the run list
+        runs.append({
+            "id": path.name,
+            "name": _run_display_name(path, config),
+            "task": config.get("isaac_task", "state"),
+            "status": state,
+            "started_at": status.get("started_at"),
+            "finished_at": status.get("finished_at") or status.get("cancelled_at"),
+            "iteration": metrics[-1]["iteration"] if metrics else 0,
+            "iterations": config.get("iterations"),
+            "num_envs": config.get("num_envs"),
+            "reward": rewards[-1] if rewards else None,
+            "best_reward": max(rewards) if rewards else None,
+            "value_loss": metrics[-1].get("vf_error_after") if metrics else None,
+            "checkpoints": len(list((path / "checkpoints").glob("model_*.pt"))),
+            "resumed": bool(config.get("resume_checkpoint")),
+            "demonstrations": config.get("demonstrations"),
+        })
+    return {"runs": runs}
+
+
 @router.get("/runs/{run_id}/curve")
 def get_training_curve(run_id: str, start: int = Query(default=0, alias="from", ge=0), end: Optional[int] = Query(default=None, alias="to", ge=0)) -> Dict[str, object]:
     """One run's curve in more detail than the run list has, optionally only a range of iterations."""
