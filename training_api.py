@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Tuple
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
@@ -53,6 +53,10 @@ cloud_import_lock = threading.Lock()
 CHECKPOINT_PATTERN = re.compile(r"^model_(?:\d+|bc)\.pt$")
 router = APIRouter(prefix="/api/training", tags=["training"])
 manager_lock = threading.Lock()
+# Names given to checkpoints and where they were dragged in the family tree. Kept apart from the runs, which stay as they are.
+CHECKPOINT_NOTES = Path(os.environ.get("CHECKPOINT_NOTES", Path.home() / ".local/share/mujocoweb/checkpoint-notes.json"))
+CHECKPOINT_ID_PATTERN = re.compile(r"^([A-Za-z0-9_-]{8,80})/((?:model_(?:\d+|bc)\.pt)|(?:policy_\d+\.pickle))$")
+notes_lock = threading.Lock()
 
 
 
@@ -101,6 +105,12 @@ class SelectCheckpointRequest(BaseModel):
 class CloudCheckpointRequest(BaseModel):
     job: str = Field(max_length=40)
     name: str = Field(max_length=40)
+
+
+class CheckpointNotesRequest(BaseModel):
+    """Only the entries that change; null takes one back."""
+    names: Dict[str, Optional[str]] = Field(default_factory=dict)
+    moved: Dict[str, Optional[Tuple[float, float]]] = Field(default_factory=dict)
 
 
 class DeleteCheckpointRequest(BaseModel):
@@ -248,6 +258,7 @@ def _checkpoint_payloads(isaac_task: Optional[str] = None) -> List[Dict[str, obj
         return checkpoints
     if isaac_task == "graspgen":
         return checkpoints
+    names = _checkpoint_notes()["names"]
     for run_directory in sorted(RUNS_DIRECTORY.iterdir(), reverse=True):
         config = _read_json(run_directory / "config.json", {})
         if not run_directory.is_dir() or config.get("engine") != "isaaclab":
@@ -264,7 +275,7 @@ def _checkpoint_payloads(isaac_task: Optional[str] = None) -> List[Dict[str, obj
                 "id": f"{run_directory.name}/{path.name}",
                 "run_id": run_directory.name,
                 "name": path.name,
-                "label": f"{_run_display_name(run_directory, config)} · {path.name}" + (" · Imitation only" if path.stem == "model_bc" else ""),
+                "label": (f"{names[given]} · " if (given := f"{run_directory.name}/{path.name}") in names else "") + f"{_run_display_name(run_directory, config)} · {path.name}" + (" · Imitation only" if path.stem == "model_bc" else ""),
                 "modified_at": path.stat().st_mtime,
                 "deletable": True,
                 "isaac_task": run_task,
@@ -422,6 +433,88 @@ def index_training_runs() -> Dict[str, object]:
             "demonstrations": config.get("demonstrations"),
         })
     return {"runs": runs}
+
+
+def _checkpoint_notes() -> Dict[str, Dict[str, object]]:
+    notes = _read_json(CHECKPOINT_NOTES, {})
+    return {"names": notes.get("names") or {}, "moved": notes.get("moved") or {}}
+
+
+def _checkpoint_id(value: object) -> Optional[str]:
+    """"run/model_5.pt", also from the full path that the earliest runs recorded."""
+    match = re.search(r"([A-Za-z0-9_-]+)/(?:checkpoints/)?([A-Za-z0-9_]+\.(?:pt|pickle))$", str(value or ""))
+    return f"{match.group(1)}/{match.group(2)}" if match else None
+
+
+@router.get("/lineage")
+def checkpoint_lineage() -> Dict[str, object]:
+    """All runs with their checkpoints and the checkpoint each one continued: the family trees."""
+    runs = []
+    for path in sorted(RUNS_DIRECTORY.iterdir()) if RUNS_DIRECTORY.exists() else []:
+        config = _read_json(path / "config.json", {}) if path.is_dir() else {}
+        if not config:
+            continue
+        engine = config.get("engine", "mujoco")
+        status = _read_json(path / "status.json", {})
+        rewards = {item["iteration"]: item.get("reward_mean") for item in _read_json(path / "metrics.json", {}).get("metrics", [])}
+        resume = _checkpoint_id(config.get("resume_checkpoint"))
+        numbers = {item.name: int(item.stem.split("_")[-1]) if item.stem != "model_bc" else -1
+                   for item in (path / "checkpoints").glob("*") if CHECKPOINT_ID_PATTERN.fullmatch(f"{path.name}/{item.name}")}
+        begin = re.search(r"model_(\d+)\.pt$", resume or "")
+        counted = [number for number in numbers.values() if number >= 0]
+        offset = int(begin.group(1)) if begin else min(counted, default=0)
+        last = max(rewards, default=0)
+        manual = set(_read_json(path / "manual_checkpoints.json", []))
+        checkpoints = []
+        for name, number in sorted(numbers.items(), key=lambda item: item[1]):
+            iteration = 0 if number < 0 else min(max(1, number if engine == "mujoco" else number - offset + 1), max(1, last))
+            checkpoints.append({"name": name, "x": iteration, "reward": rewards.get(iteration), "manual": name in manual})
+        runs.append({
+            "id": path.name,
+            "name": _run_display_name(path, config),
+            "task": "mujoco" if engine == "mujoco" else config.get("isaac_task") or "state",
+            "status": _run_payload(path)["status"].get("status", "unknown") if status else "",
+            "started_at": status.get("started_at"),
+            "resume": resume,
+            "demonstrations": len(config.get("demo_ids") or []),
+            "checkpoints": checkpoints,
+        })
+    return {"runs": runs, **_checkpoint_notes()}
+
+
+@router.get("/checkpoint-notes")
+def get_checkpoint_notes() -> Dict[str, object]:
+    return _checkpoint_notes()
+
+
+@router.post("/checkpoint-notes")
+def set_checkpoint_notes(request: CheckpointNotesRequest) -> Dict[str, object]:
+    """Name checkpoints or remember where they were dragged."""
+    if len(request.names) + len(request.moved) > 5000:
+        raise HTTPException(status_code=413, detail="Too many changes at once.")
+    for checkpoint in {*request.names, *request.moved}:
+        match = CHECKPOINT_ID_PATTERN.fullmatch(checkpoint)
+        run = match.group(1) if match else ""
+        # A checkpoint on RunPod's storage need not have been fetched to this PC yet.
+        known = CLOUD_JOB_PATTERN.fullmatch(run[len(CLOUD_PREFIX):]) if run.startswith(CLOUD_PREFIX) else (RUNS_DIRECTORY / run).is_dir()
+        if not match or not known:
+            raise HTTPException(status_code=404, detail="Unknown checkpoint.")
+    with notes_lock:
+        notes = _checkpoint_notes()
+        for checkpoint, name in request.names.items():
+            name = " ".join((name or "").split())[:60]
+            if name:
+                notes["names"][checkpoint] = name
+            else:
+                notes["names"].pop(checkpoint, None)
+        for checkpoint, place in request.moved.items():
+            if place and all(abs(value) < 100_000 for value in place) and any(place):
+                notes["moved"][checkpoint] = [round(value) for value in place]
+            else:
+                notes["moved"].pop(checkpoint, None)
+        CHECKPOINT_NOTES.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(CHECKPOINT_NOTES, notes)
+    return notes
 
 
 @router.get("/runs/{run_id}/curve")
