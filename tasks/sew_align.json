@@ -16,7 +16,7 @@
   "train_env": "Isaac-Align-Cotton-Franka-Train",
   "experiment": "align_cotton",
   "trainer": "isaac3_train.py",
-  "iterations": 1500,
+  "iterations": 600,
   "envs": 512,
   "camera": {
     "target": [

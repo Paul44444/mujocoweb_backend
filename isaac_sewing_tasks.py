@@ -30,7 +30,7 @@ from isaac_cotton_task import HEIGHT, WEIGHT, WIDTH, CottonLiftEnvCfg, cloth_mes
 
 COLUMNS_LIVE, COLUMNS_TRAIN = 28, 20  # triangles across the cloth: 7 mm and 10 mm
 THICKNESS = 0.002  # the cloth rests this high above the table [m]
-READY = (0.40, 0.0, 0.035)  # fingertips at the start of an episode [m]
+READY = (0.45, 0.0, 0.04)  # fingertips at the start of an episode [m]
 # Friction against cotton (the contact takes the geometric mean with the cloth's own 0.6)
 FRICTION = {"finger": 1.35, "Table": 0.10}  # rubber fingertips 0.9, smooth sewing table 0.25
 
@@ -517,7 +517,7 @@ def hand_on_cloth(env):
     """A small hint for the beginning: the hand belongs on the cloth."""
     state = board(env).look()
     middle = state.points[..., :2].mean(1) if isinstance(state, AlignBoard) else torch.tensor([NEEDLE[0] - 0.075, NEEDLE[1]], device=env.device)
-    return near((state.tip[:, :2] - middle).norm(dim=-1), 0.08) * near((state.tip[:, 2] - 0.002).clamp(min=0), 0.03)
+    return near((state.tip[:, :2] - middle).norm(dim=-1), 0.10) * near((state.tip[:, 2] - 0.002).clamp(min=0), 0.05)
 
 
 def seam_on_line(env):
@@ -584,7 +584,7 @@ class AlignRewardsCfg:
     coarse = RewardTermCfg(func=align_coarse, weight=2.0)
     fine = RewardTermCfg(func=align_fine, weight=6.0)
     success = RewardTermCfg(func=succeeded, weight=6.0)
-    hand = RewardTermCfg(func=hand_on_cloth, weight=0.5)
+    hand = RewardTermCfg(func=hand_on_cloth, weight=1.0)
     action_rate = RewardTermCfg(func=base_mdp.action_rate_l2, weight=-0.01)
 
 
@@ -592,7 +592,7 @@ class AlignRewardsCfg:
 class SewRewardsCfg:
     line = RewardTermCfg(func=seam_on_line, weight=8.0)
     success = RewardTermCfg(func=succeeded, weight=60.0)
-    hand = RewardTermCfg(func=hand_on_cloth, weight=0.5)
+    hand = RewardTermCfg(func=hand_on_cloth, weight=1.0)
     fingers = RewardTermCfg(func=too_close, weight=-2.0)
     waves = RewardTermCfg(func=bunched_up, weight=-2.0)
     action_rate = RewardTermCfg(func=base_mdp.action_rate_l2, weight=-0.01)
@@ -654,7 +654,7 @@ class SewingBaseCfg(CottonLiftEnvCfg):
 
 
 # Joint angles with the fingertips at READY, pointing down.
-READY_JOINTS = (0.0, 0.1, 0.0, -2.6, 0.0, 2.7, 0.785)
+READY_JOINTS = (0.0, 0.3224, 0.0, -2.5443, 0.0, 2.8667, 0.785)
 
 
 @configclass
