@@ -1,0 +1,35 @@
+{
+  "order": 78,
+  "title": "Guide a seam",
+  "name": "Franka · guide a seam",
+  "detail": "Steer the cotton so the needle follows the marked line",
+  "row": "Sewing · Production steps",
+  "row_detail": "Cotton under realistic physics: what happens before and at the sewing machine.",
+  "tags": [
+    "Cloth physics",
+    "Sewing",
+    "PPO"
+  ],
+  "seconds": 40,
+  "runtime": "isaaclab3",
+  "play_env": "Isaac-Sew-Cotton-Franka",
+  "train_env": "Isaac-Sew-Cotton-Franka-Train",
+  "experiment": "sew_cotton",
+  "trainer": "isaac3_train.py",
+  "iterations": 1500,
+  "envs": 512,
+  "camera": {
+    "target": [
+      0.5,
+      0,
+      0.05
+    ],
+    "orbit": [
+      80,
+      27,
+      0.68
+    ]
+  },
+  "based_on": "Lift a cloth · Cotton",
+  "module": "isaac_sewing_tasks"
+}

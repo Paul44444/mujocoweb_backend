@@ -5,6 +5,10 @@ looking too soft and too stretchy. Here every step first solves the whole cloth 
 step on VBD's own energy (stretch, bending, damping, inertia) by conjugate gradients, separately for each
 environment. Points in contact are held during that solve; they belong to the VBD sweeps before and after it.
 Letting them take part made resting cloth jump off its support.
+
+Two additions for cloth that lies flat on a table (all of it in contact): with ``slide`` the points in contact
+take part along the surface, including friction, and only their distance to it stays with the sweeps; and a sewing
+machine can transport the cloth at one spot per environment (``feed``).
 """
 import warp as wp
 from newton.solvers import SolverVBD
@@ -154,6 +158,7 @@ def hinge_product(p: wp.array[wp.vec3], edge: wp.array2d[wp.int32], arms: wp.arr
 
 @wp.kernel(enable_backward=False)
 def begin(x: wp.array[wp.vec3], inertia: wp.array[wp.vec3], contact: wp.array[wp.mat33],
+          force: wp.array[wp.vec3], slide: bool,
           mass: wp.array[float], inverse_mass: wp.array[float], flags: wp.array[wp.int32], world: wp.array[wp.int32], dt: float,
           gradient: wp.array[wp.vec3], diagonal: wp.array[wp.mat33], inverse: wp.array[wp.mat33],
           step: wp.array[wp.vec3], r: wp.array[wp.vec3], p: wp.array[wp.vec3], rz: wp.array[float]):
@@ -162,23 +167,47 @@ def begin(x: wp.array[wp.vec3], inertia: wp.array[wp.vec3], contact: wp.array[wp
     r[i] = wp.vec3(0.0)
     p[i] = wp.vec3(0.0)
     inverse[i] = wp.mat33(0.0)
-    if inverse_mass[i] == 0.0 or not flags[i] & 1 or wp.trace(contact[i]) != 0.0:
+    touching = wp.trace(contact[i]) != 0.0
+    if inverse_mass[i] == 0.0 or not flags[i] & 1 or (touching and not slide):
         return
     m = mass[i] / (dt * dt)
-    inverse[i] = wp.inverse(diagonal[i] + wp.identity(n=3, dtype=float) * m)
     r[i] = -gradient[i] - (x[i] - inertia[i]) * m
+    whole = diagonal[i] + wp.identity(n=3, dtype=float) * m
+    if touching:
+        # The contact is by far stiffest along its normal; move only across it.
+        h = contact[i] / wp.trace(contact[i])
+        h = h * h
+        h = h * h
+        h = h * h
+        n = wp.vec3(h[0, 0], h[1, 0], h[2, 0])
+        if h[1, 1] > h[0, 0] and h[1, 1] >= h[2, 2]:
+            n = wp.vec3(h[0, 1], h[1, 1], h[2, 1])
+        elif h[2, 2] > h[0, 0]:
+            n = wp.vec3(h[0, 2], h[1, 2], h[2, 2])
+        n = wp.normalize(n)
+        a = wp.vec3(1.0, 0.0, 0.0)
+        if wp.abs(n[0]) > 0.7:
+            a = wp.vec3(0.0, 1.0, 0.0)
+        a = wp.normalize(a - n * wp.dot(a, n))
+        b = wp.cross(n, a)
+        whole = whole + contact[i]
+        block = wp.inverse(wp.mat22(wp.dot(a, whole * a), wp.dot(a, whole * b), wp.dot(b, whole * a), wp.dot(b, whole * b)))
+        inverse[i] = wp.outer(a, a) * block[0, 0] + wp.outer(a, b) * block[0, 1] + wp.outer(b, a) * block[1, 0] + wp.outer(b, b) * block[1, 1]
+        r[i] = r[i] + force[i]
+    else:
+        inverse[i] = wp.inverse(whole)
     p[i] = inverse[i] * r[i]
     wp.atomic_add(rz, wp.max(world[i], 0), wp.dot(r[i], p[i]))
 
 
 @wp.kernel(enable_backward=False)
-def finish_product(p: wp.array[wp.vec3], mass: wp.array[float], inverse: wp.array[wp.mat33], world: wp.array[wp.int32],
+def finish_product(p: wp.array[wp.vec3], contact: wp.array[wp.mat33], mass: wp.array[float], inverse: wp.array[wp.mat33], world: wp.array[wp.int32],
                    dt: float, out: wp.array[wp.vec3], pq: wp.array[float]):
     i = wp.tid()
-    if inverse[i][0, 0] == 0.0:
+    if wp.trace(inverse[i]) == 0.0:
         out[i] = wp.vec3(0.0)
         return
-    out[i] = out[i] + p[i] * (mass[i] / (dt * dt))
+    out[i] = out[i] + p[i] * (mass[i] / (dt * dt)) + contact[i] * p[i]
     wp.atomic_add(pq, wp.max(world[i], 0), wp.dot(p[i], out[i]))
 
 
@@ -235,10 +264,34 @@ def start(before: wp.array[wp.vec3], velocity: wp.array[wp.vec3], inverse_mass: 
     x[i] = at
 
 
+@wp.kernel(enable_backward=False)
+def transport(x: wp.array[wp.vec3], before: wp.array[wp.vec3], inertia: wp.array[wp.vec3], mass: wp.array[float], inverse_mass: wp.array[float],
+              world: wp.array[wp.int32], foot: wp.array[wp.vec3], velocity: wp.array[wp.vec3], size: wp.vec2, grip: float, density: float, dt: float,
+              new_mass: wp.array[float], new_inertia: wp.array[wp.vec3]):
+    """Presser foot and feed dogs: friction of at most ``grip`` [N/m^2] towards the feed velocity, on the cloth under the foot.
+
+    Written as a heavier point with a shifted rest position, which is the same quadratic energy as the implicit friction."""
+    i = wp.tid()
+    new_mass[i] = mass[i]
+    new_inertia[i] = inertia[i]
+    w = wp.max(world[i], 0)
+    d = before[i] - foot[w]
+    inside = wp.clamp(1.5 - wp.abs(d[0]) / size[0], 0.0, 1.0) * wp.clamp(1.5 - wp.abs(d[1]) / size[1], 0.0, 1.0)
+    if inverse_mass[i] == 0.0 or inside == 0.0 or d[2] > 0.01:
+        return
+    goal = before[i] + velocity[w] * dt
+    slip = x[i] - goal
+    slip = wp.vec3(slip[0], slip[1], 0.0)
+    extra = grip * inside * mass[i] / density / wp.max(wp.length(slip), 0.005 * dt) * dt * dt
+    new_mass[i] = mass[i] + extra
+    new_inertia[i] = (inertia[i] * mass[i] + goal * extra) / (mass[i] + extra)
+
+
 class ClothVBD(SolverVBD):
     """SolverVBD with ``global_iterations`` conjugate-gradient iterations after the first sweep of each step."""
 
-    def __init__(self, model, *, global_iterations: int = 40, global_step_limit: float = 0.002, contact_stiffness: float = 0.0, contact_damping: float = 0.0, **options):
+    def __init__(self, model, *, global_iterations: int = 40, global_step_limit: float = 0.002, contact_stiffness: float = 0.0, contact_damping: float = 0.0,
+                 slide: bool = False, friction: dict | None = None, feed_grip: float = 0.0, feed_size: tuple = (0.0, 0.0), feed_density: float = 1.0, **options):
         # [N/m] and [N s/m] of every contact between the cloth and a body; 0: Newton's mean of both materials.
         self.contact_stiffness, self.contact_damping = contact_stiffness, contact_damping
         super().__init__(model, **options)
@@ -246,6 +299,18 @@ class ClothVBD(SolverVBD):
         self.global_iterations, self.global_step_limit = global_iterations, global_step_limit
         self._first_sweep = False
         n, worlds = model.particle_count, max(1, model.world_count)
+        self.slide = slide
+        # Friction per shape (part of its path: coefficient); the contact uses the geometric mean with the cloth's.
+        if friction:
+            values = model.shape_material_mu.numpy()
+            for index, label in enumerate(model.shape_label):
+                values[index] = next((value for part, value in friction.items() if part in label), values[index])
+            model.shape_material_mu.assign(values)
+        self.feed_grip, self.feed_size, self.feed_density = feed_grip, wp.vec2(*feed_size), feed_density
+        with wp.ScopedDevice(self.device):
+            self.feed_foot, self.feed_velocity = wp.zeros(worlds, dtype=wp.vec3), wp.zeros(worlds, dtype=wp.vec3)
+            self._feed_mass, self._feed_inertia = wp.zeros(n, dtype=float), wp.zeros(n, dtype=wp.vec3)
+        ClothVBD.latest = self  # the sewing task sets the feed here
         with wp.ScopedDevice(self.device):
             self._gradient, self._step, self._r, self._p, self._q = (wp.zeros(n, dtype=wp.vec3) for _ in range(5))
             self._diagonal, self._inverse = (wp.zeros(n, dtype=wp.mat33) for _ in range(2))
@@ -270,6 +335,18 @@ class ClothVBD(SolverVBD):
             self._penetration_free_truncation(state_in, contacts)
 
     def _solve_particle_iteration(self, state_in, state_out, contacts, dt, *args, **options):
+        if not self.feed_grip:
+            return self._sweep(state_in, state_out, contacts, dt, *args, **options)
+        m, mass, inertia = self.model, self.model.particle_mass, self.inertia
+        wp.launch(transport, dim=m.particle_count, inputs=[state_in.particle_q, self.particle_q_prev, inertia, mass, m.particle_inv_mass, m.particle_world,
+                  self.feed_foot, self.feed_velocity, self.feed_size, self.feed_grip, self.feed_density, dt, self._feed_mass, self._feed_inertia], device=self.device)
+        m.particle_mass, self.inertia = self._feed_mass, self._feed_inertia
+        try:
+            self._sweep(state_in, state_out, contacts, dt, *args, **options)
+        finally:
+            m.particle_mass, self.inertia = mass, inertia
+
+    def _sweep(self, state_in, state_out, contacts, dt, *args, **options):
         super()._solve_particle_iteration(state_in, state_out, contacts, dt, *args, **options)
         if self._first_sweep:
             self._first_sweep = False
@@ -284,12 +361,12 @@ class ClothVBD(SolverVBD):
         wp.launch(triangles, dim=m.tri_count, inputs=[x, self.particle_q_prev, *membrane, self._f0, self._f1, self._stress, self._gradient, self._diagonal], device=self.device)
         wp.launch(hinges, dim=m.edge_count, inputs=[x, self.particle_q_prev, m.edge_indices, m.edge_rest_angle, m.edge_rest_length, m.edge_bending_properties, dt,
                   self._arms, self._stiffness, self._gradient, self._diagonal], device=self.device)
-        wp.launch(begin, dim=n, inputs=[x, self.inertia, self.particle_hessians, m.particle_mass, m.particle_inv_mass, m.particle_flags,
+        wp.launch(begin, dim=n, inputs=[x, self.inertia, self.particle_hessians, self.particle_forces, self.slide, m.particle_mass, m.particle_inv_mass, m.particle_flags,
                   m.particle_world, dt, self._gradient, self._diagonal, self._inverse, self._step, self._r, self._p, self._rz], device=self.device)
         for _ in range(self.global_iterations):
             wp.launch(triangle_product, dim=m.tri_count, inputs=[self._p, *membrane, self._f0, self._f1, self._stress, self._q], device=self.device)
             wp.launch(hinge_product, dim=m.edge_count, inputs=[self._p, m.edge_indices, self._arms, self._stiffness, self._q], device=self.device)
-            wp.launch(finish_product, dim=n, inputs=[self._p, m.particle_mass, self._inverse, m.particle_world, dt, self._q, self._pq], device=self.device)
+            wp.launch(finish_product, dim=n, inputs=[self._p, self.particle_hessians, m.particle_mass, self._inverse, m.particle_world, dt, self._q, self._pq], device=self.device)
             wp.launch(advance, dim=n, inputs=[self._p, self._q, self._inverse, m.particle_world, self._rz, self._pq, self._step, self._r, self._after], device=self.device)
             wp.launch(turn, dim=n, inputs=[self._r, self._inverse, m.particle_world, self._rz, self._after, self._p, self._q], device=self.device)
             wp.launch(next_round, dim=self._rz.shape[0], inputs=[self._rz, self._after, self._pq], device=self.device)

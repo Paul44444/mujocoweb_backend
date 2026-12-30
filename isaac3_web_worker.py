@@ -53,6 +53,7 @@ WIDTH, HEIGHT = 1280, 720
 HALF_WIDTH = 20.955 / (2.0 * 24.0)
 HALF_HEIGHT = HALF_WIDTH * HEIGHT / WIDTH
 TCP_OFFSET = (0.0, 0.0, 0.1034)
+FINGERTIP = 0.009  # the very tip of the fingers is this much below the point between them
 TOP_DOWN = (1.0, 0.0, 0.0, 0.0)
 DAY = 24.0 * 60.0 * 60.0
 
@@ -160,7 +161,7 @@ class Arm:
         self.row = self.hand - 1 if robot.is_fixed_base else self.hand
         self.offset = torch.tensor([TCP_OFFSET])
         self.wanted = torch.tensor([TOP_DOWN])
-        self.scale = float(u.action_manager.get_term("arm_action").cfg.scale)
+        self.scale = None if board else float(u.action_manager.get_term("arm_action").cfg.scale)
         self.reset()
 
     def reset(self):
@@ -192,6 +193,12 @@ class Arm:
         The joint targets themselves are moved a little every step until the
         gripper is where it should be. That also carries the arm's weight.
         """
+        if board:  # the task's own hand moves by position; the fingers open and close step by step
+            wanted = board.hand.target.clone()
+            wanted[0, :3] = target[0].to(device) - torch.tensor([0.0, 0.0, FINGERTIP], device=device)
+            action = board.steer(wanted, 1.0)
+            action[0, 4] = gripper
+            return action
         error, turn = math_utils.compute_pose_error(self.position, self.rotation, target, self.wanted, rot_error_type="axis_angle")
         error = error * min(1.0, step_limit / max(float(error.norm()), 1e-6))
         turn = turn * min(1.0, 0.4 / max(float(turn.norm()), 1e-6))
@@ -218,16 +225,19 @@ class Hold:
         if self.target is None:
             self.target = arm.cloth[None].clone()
             self.target[0, 2] += 0.22
+        if board:
+            return board.scripted()  # simple fixed rules, shown as a scripted preview
         return arm.action(self.target, 1.0)
 
 
 def goal_position():
     """Where the middle of the cloth should go (the robot's base is the origin)."""
-    return u.command_manager.get_command(goal_name)[:1, :3]
+    return board.center_of_goal()[None] if board else u.command_manager.get_command(goal_name)[:1, :3]
 
 
 def hold_goal():
-    u.command_manager.get_term(goal_name).time_left.fill_(DAY)
+    if not board:
+        u.command_manager.get_term(goal_name).time_left.fill_(DAY)
 
 
 def observe():
@@ -253,8 +263,8 @@ def capture_state():
         "initial_robot_joint_pos": robot.data.joint_pos.torch[0].cpu().numpy().copy(),
         "initial_robot_joint_vel": robot.data.joint_vel.torch[0].cpu().numpy().copy(),
         "initial_cloth_nodal_state": cloth.data.nodal_state_w.torch[0].cpu().numpy().copy(),
-        "initial_support_poses": np.stack([item.data.root_pose_w.torch[0].cpu().numpy() for item in supports]),
-        "initial_task_target_pose": u.command_manager.get_command(goal_name)[0].cpu().numpy().copy(),
+        "initial_support_poses": np.stack([item.data.root_pose_w.torch[0].cpu().numpy() for item in supports]) if supports else np.zeros((0, 7)),
+        "initial_task_target_pose": (board.memory() if board else u.command_manager.get_command(goal_name)[0]).cpu().numpy().copy(),
         "initial_previous_action": u.action_manager.action[0].cpu().numpy().copy(),
     }
 
@@ -273,7 +283,10 @@ def restore_state(state, offset=(0.0, 0.0)):
     for item, pose in zip(supports, tensor("initial_support_poses")):
         pose[:2] += shift
         item.write_root_pose_to_sim_index(root_pose=pose[None], env_ids=everything)
-    u.command_manager.get_command(goal_name).copy_(tensor("initial_task_target_pose")[None])
+    if board:
+        board.remember(tensor("initial_task_target_pose"))
+    else:
+        u.command_manager.get_command(goal_name).copy_(tensor("initial_task_target_pose")[None])
     u.action_manager.action.copy_(tensor("initial_previous_action")[None])
     hold_goal()
     u.sim.forward()
@@ -284,8 +297,9 @@ def restore_state(state, offset=(0.0, 0.0)):
 def load_demo(path):
     with np.load(path) as payload:
         values = {key: np.array(payload[key]) for key in payload.files}
-    if "initial_cloth_nodal_state" not in values:
-        raise ValueError("This demonstration was not recorded in the cloth task")
+    if "initial_cloth_nodal_state" not in values or values["initial_cloth_nodal_state"].shape != tuple(cloth.data.nodal_state_w.torch[0].shape) \
+            or np.asarray(values["actions"]).shape[-1] != u.action_manager.total_action_dim:
+        raise ValueError("This demonstration was not recorded in this cloth task")
     return values
 
 
@@ -433,7 +447,7 @@ def next_action():
     if demo["active"]:
         target = demo["target"]
         target += torch.as_tensor(demo["movement"], dtype=torch.float32)[None] * 0.0045
-        target[0] = torch.minimum(torch.maximum(target[0], torch.tensor([0.20, -0.45, 0.008])), torch.tensor([0.80, 0.45, 0.80]))
+        target[0] = torch.minimum(torch.maximum(target[0], torch.tensor([0.20, -0.45, 0.0 if board else 0.008])), torch.tensor([0.80, 0.45, 0.80]))
         action = arm.action(target, demo["gripper"])
         if demo["recording"]:
             demo["observations"].append(observations[0].cpu().numpy())
@@ -446,13 +460,30 @@ def next_action():
     return hold.action()
 
 
+def draw_lines(image):
+    """Markings and stitches of the task, hidden where something is in front of them."""
+    depth = sensor.data.output["distance_to_image_plane"]
+    depth = getattr(depth, "torch", depth)[0, ..., 0].cpu().numpy()
+    draw = ImageDraw.Draw(image)
+    for points, color, width in board.drawing():
+        points = points.cpu().numpy()
+        fine = np.concatenate([np.linspace(a, b, 6)[:-1] for a, b in zip(points[:-1], points[1:])] + [points[-1:]])
+        spots = [camera.pixel(point + [0.0, 0.0, 0.001]) for point in fine]
+        seen = [spot is not None and 0 <= spot[0] < WIDTH and 0 <= spot[1] < HEIGHT and not 0 < depth[int(spot[1]), int(spot[0])] < spot[2] - 0.012 for spot in spots]
+        for a, b, first, second in zip(spots[:-1], spots[1:], seen[:-1], seen[1:]):
+            if first and second:
+                draw.line([a[:2], b[:2]], fill=color, width=width)
+
+
 def publish_frame():
     pixels = sensor.data.output["rgb"]
     pixels = getattr(pixels, "torch", pixels)[0, ..., :3].cpu().numpy()
     image = Image.fromarray(np.ascontiguousarray(pixels, dtype=np.uint8))
     # The goal is only a number in the simulation; draw it as a ring.
+    if board:
+        draw_lines(image)
     goal = arm.goal.numpy()
-    spot = camera.pixel(goal)
+    spot = None if board else camera.pixel(goal)
     if spot:
         reached = float((arm.cloth - arm.goal).norm()) < 0.05
         color = (46, 204, 113) if reached else (255, 140, 0)
@@ -521,13 +552,15 @@ config.episode_length_s = DAY
 policy = checkpoint = None
 demo = {"active": False, "recording": False, "playback": None, "index": 0, "actions": []}
 for name, term in vars(config.terminations).items():
-    if term is not None and name != "time_out":
+    if term is not None and name not in ("time_out", "seam_finished"):
         term.func = only_for_policies(term.func)
-goal_name = next(name for name, term in vars(config.commands).items() if term is not None)
-getattr(config.commands, goal_name).debug_vis = False
-getattr(config.commands, goal_name).success_vis_colors = ((0.58, 0.45, 0.34), (0.42, 0.62, 0.40))  # the table turns green at the goal
+has_board = hasattr(config, "board")  # tasks with their own hand, goal and drawing (isaac_sewing_tasks.py)
+if not has_board:
+    goal_name = next(name for name, term in vars(config.commands).items() if term is not None)
+    getattr(config.commands, goal_name).debug_vis = False
+    getattr(config.commands, goal_name).success_vis_colors = ((0.58, 0.45, 0.34), (0.42, 0.62, 0.40))  # the table turns green at the goal
 config.scene.web_camera = CameraCfg(
-    prim_path="{ENV_REGEX_NS}/WebCamera", width=WIDTH, height=HEIGHT, data_types=["rgb"],
+    prim_path="{ENV_REGEX_NS}/WebCamera", width=WIDTH, height=HEIGHT, data_types=["rgb", "distance_to_image_plane"] if has_board else ["rgb"],
     spawn=sim_utils.PinholeCameraCfg(focal_length=24.0, horizontal_aperture=20.955, clipping_range=(0.05, 100.0)),
     offset=CameraCfg.OffsetCfg(pos=(1.4, 1.0, 0.8), convention="opengl"),
     renderer_cfg=NewtonWarpRendererCfg(enable_shadows=True),
@@ -546,6 +579,7 @@ hold = Hold()
 try:
     with torch.inference_mode():
         env.reset()
+        board = sys.modules[entry["module"]].board(u) if has_board else None
         arm = Arm()
         restart()
         observation_size = observations.shape[1]

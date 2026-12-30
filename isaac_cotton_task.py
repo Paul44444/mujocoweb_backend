@@ -66,6 +66,7 @@ def cloth_mesh(width: float, height: float, edge: float):
 def spawn_cloth(prim_path, cfg, translation=None, orientation=None, **kwargs):
     points, faces = cloth_mesh(*cfg.size, cfg.size[0] / cfg.edge_refinement)
     points[:, 2] = WAVES * np.sin(points[:, 0] * 47 + 1) * np.cos(points[:, 1] * 38 + 0.5)
+    cfg = cfg.replace(edge_refinement=max(1.0, 0.7 * cfg.edge_refinement))  # the mesh is fine enough; rounding must not split its triangles
     return meshes._spawn_mesh_geom_from_mesh(prim_path, cfg, trimesh.Trimesh(points, faces, process=False), translation, orientation)
 
 
@@ -82,6 +83,16 @@ class ClothSolverCfg(VBDSolverCfg):
     """Stiffness of a contact between the cloth and a body [N/m]."""
     contact_damping: float = 0.0
     """Damping of such a contact [N s/m]."""
+    slide: bool = False
+    """Cloth lying on a table: the global solve also moves the points in contact, along the surface."""
+    friction: dict | None = None
+    """Friction coefficient by part of a shape's path."""
+    feed_grip: float = 0.0
+    """Friction with which a sewing machine transports the cloth [N/m^2]."""
+    feed_size: tuple = (0.0, 0.0)
+    """Half the size of the transported area [m]."""
+    feed_density: float = 1.0
+    """Weight of the cloth [kg/m^2]."""
 
 
 @configclass

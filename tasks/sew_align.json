@@ -1,0 +1,35 @@
+{
+  "order": 77,
+  "title": "Align a cut piece",
+  "name": "Franka · align a cut piece",
+  "detail": "Push a shifted, wrinkled piece of cotton flat onto its marking",
+  "row": "Sewing · Production steps",
+  "row_detail": "Cotton under realistic physics: what happens before and at the sewing machine.",
+  "tags": [
+    "Cloth physics",
+    "Sewing",
+    "PPO"
+  ],
+  "seconds": 40,
+  "runtime": "isaaclab3",
+  "play_env": "Isaac-Align-Cotton-Franka",
+  "train_env": "Isaac-Align-Cotton-Franka-Train",
+  "experiment": "align_cotton",
+  "trainer": "isaac3_train.py",
+  "iterations": 1500,
+  "envs": 512,
+  "camera": {
+    "target": [
+      0.46,
+      0,
+      0.03
+    ],
+    "orbit": [
+      -35,
+      42,
+      0.85
+    ]
+  },
+  "based_on": "Lift a cloth · Cotton",
+  "module": "isaac_sewing_tasks"
+}
