@@ -1,0 +1,39 @@
+{
+  "order": 76,
+  "title": "Lift a cloth · Cotton",
+  "name": "Franka · lift a cotton cloth",
+  "detail": "Fine mesh and cotton that folds, drapes and rests on itself",
+  "row": "Franka · Cloth",
+  "row_detail": "Soft textile physics with Isaac Lab 3.",
+  "tags": [
+    "Cloth physics",
+    "Fine mesh",
+    "PPO"
+  ],
+  "seconds": 40,
+  "runtime": "isaaclab3",
+  "play_env": "Isaac-Lift-Cotton-Franka",
+  "train_env": "Isaac-Lift-Cotton-Franka-Train",
+  "experiment": "lift_cotton",
+  "trainer": "isaac3_train.py",
+  "iterations": 3000,
+  "envs": 512,
+  "camera": {
+    "target": [
+      0.42,
+      0.0,
+      0.2
+    ],
+    "orbit": [
+      -40,
+      22,
+      1.45
+    ]
+  },
+  "based_on": "Lift a cloth",
+  "module": "isaac_cotton_task",
+  "policies_from": [
+    "cloth_lift"
+  ],
+  "default_checkpoint": "nvidia-lift-cloth/model_4500.pt"
+}

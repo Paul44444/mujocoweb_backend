@@ -64,6 +64,7 @@ ISAAC_ENTRIES: Dict[str, List[str]] = {
 CLOTH = "isaac3-lift-task:config/franka_soft"
 ISAAC_ENTRIES["cloth_lift"] = ["isaac-web:tasks/cloth_lift.json", f"{CLOTH}/franka_cloth_env_cfg.py", f"{CLOTH}/franka_soft_env_cfg.py",
                                f"{CLOTH}/agents/rsl_rl_ppo_cfg.py"]
+ISAAC_ENTRIES["cloth_cotton"] = ["isaac-web:tasks/cloth_cotton.json", "isaac-web:isaac_cotton_task.py", "isaac-web:isaac_cloth_solver.py", *ISAAC_ENTRIES["cloth_lift"][1:]]
 ISAAC3_ENGINE = ["isaac-web:isaac3_web_worker.py", "isaac-web:isaac3_train.py", "isaac-web:isaac_training_worker.py"]
 ISAAC_ENGINE = ["isaac-web:isaac_web_worker.py", "isaac-web:isaac_training_worker.py",
                 "isaac-franka-robot:franka.py"]

@@ -182,7 +182,7 @@ def _run_display_name(run_directory: Path, config: Dict[str, object]) -> str:
 
 def _checkpoint_fits(run_task: str, task: str) -> bool:
     """Whether a policy trained on run_task can also drive task (same observations)."""
-    return run_task == task or (task, run_task) in {("vision", "state"), ("labware", "labware_lift")}
+    return run_task == task or (task, run_task) in {("vision", "state"), ("labware", "labware_lift")} or run_task in (task_catalog.get(task) or {}).get("policies_from", [])
 
 
 def _clean_user(name: str) -> str:
