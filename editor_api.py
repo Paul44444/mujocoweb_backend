@@ -32,6 +32,7 @@ ISAAC_REPOSITORIES = {
     "isaac-web": ROOT,
     "isaac-lift-task": Path("/home/paul/IsaacLab/source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/lift"),
     "isaac-franka-robot": Path("/home/paul/IsaacLab/source/isaaclab_assets/isaaclab_assets/robots"),
+    "isaac3-lift-task": Path("/home/paul/IsaacLab31/source/isaaclab_tasks/isaaclab_tasks/core/lift"),
     "isaac-training": Path("/home/paul/IsaacLab/scripts/reinforcement_learning"),
 }
 REPOSITORIES = {**MUJOCO_REPOSITORIES, **ISAAC_REPOSITORIES}
@@ -45,7 +46,7 @@ LIMITED_ROOT_FILES = {
     "isaac-web": ("isaac_web_worker.py",),
     "isaac-franka-robot": ("franka.py",),
 }
-ISAAC_RUNTIME_ROOTS = {"isaac-web", "isaac-lift-task", "isaac-franka-robot"}
+ISAAC_RUNTIME_ROOTS = {"isaac-web", "isaac-lift-task", "isaac3-lift-task", "isaac-franka-robot"}
 BACKUP_DIR = Path(os.environ.get("EDITOR_BACKUP_DIR", "/home/paul/.local/share/mujocoweb-editor-backups"))
 SCENE_DIR = Path(os.environ.get("MUJOCOWEB_SCENE_DIR", "/home/paul/.local/share/mujocoweb-scenes"))
 SCENE_ASSETS = [

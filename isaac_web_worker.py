@@ -15,9 +15,12 @@ import math
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import socket
 import time
+
+clean_environment = os.environ.copy()  # before Isaac Sim adds its own library paths
 
 from isaaclab.app import AppLauncher
 import faulthandler
@@ -104,13 +107,19 @@ if args.task_mode is None:
             task_mode = selected_task["task"]
     except (OSError, ValueError, TypeError):
         pass
-policy_selection = {}
-try:
-    policy_selection = json.loads(policy_selection_path.read_text(encoding="utf-8"))
-except (OSError, ValueError, TypeError):
-    pass
-checkpoint_path = Path(policy_selection.get("path", "")) if policy_selection.get("path") else None
-checkpoint_id = policy_selection.get("id") if checkpoint_path and checkpoint_path.is_file() else None
+
+
+def read_policy_selection():
+    """Path and id of the policy the website selected, or (None, None)."""
+    try:
+        selection = json.loads(policy_selection_path.read_text(encoding="utf-8"))
+        path = Path(selection.get("path") or "")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None, None
+    return (path, selection.get("id")) if path.is_file() else (None, None)
+
+
+checkpoint_path, checkpoint_id = read_policy_selection()
 stopping = False
 simulation_paused = False
 demo_directory = Path(os.environ.get("ISAAC_DEMO_DIRECTORY", Path.home() / ".local/share/mujocoweb/demos"))
@@ -236,6 +245,68 @@ def load_actor(checkpoint: Path) -> torch.nn.Module:
     return actor
 
 
+def run_other_runtime(task: str) -> str | None:
+    """Live view of a task that needs another Isaac Lab installation: its own worker shows it.
+
+    Returns the task selected next, or None when this service is stopped.
+    Isaac Sim stays loaded here, so switching back is quick.
+    """
+    environment = {key: value for key, value in clean_environment.items() if key not in {"NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"}}
+    environment.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    pause = 5.0
+    while not stopping:
+        installation = task_catalog.runtime(task_catalog.get(task))
+        if installation is None:
+            return task
+        atomic_json(status_path, {"status": "starting", "task": task})
+        print(f"Starting the {installation['root'].name} live view for {task}", flush=True)
+        started = time.time()
+        error = "The live view of this task stopped"
+        try:
+            child = subprocess.Popen(
+                [str(installation["python"]), "-u", str(installation["live_worker"]), "--task-mode", task,
+                 "--output-directory", str(output_directory), "--selection-directory", str(selection_directory),
+                 "--jpeg-quality", str(args.jpeg_quality)],
+                cwd=str(installation["root"]), env=environment, stdin=subprocess.DEVNULL)
+        except OSError as exc:
+            child, error = None, f"Isaac Lab 3 could not be started: {exc}"
+        while child is not None and child.poll() is None:
+            if stopping:
+                child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                return None
+            try:
+                last_sign = metadata_path.stat().st_mtime
+            except OSError:
+                last_sign = 0.0
+            # The first start compiles the cloth physics (several minutes); later the images are the sign of life.
+            if time.time() - last_sign < 60 or time.time() - started < 900 and last_sign < started:
+                notify_service("READY=1\nWATCHDOG=1")
+            else:
+                print("The live view no longer draws; restarting it", flush=True)
+                child.kill()
+                child.wait()
+            time.sleep(0.25)
+        try:
+            selected = json.loads(task_selection_path.read_text(encoding="utf-8")).get("task")
+        except (OSError, ValueError):
+            selected = task
+        if selected != task and task_catalog.get(str(selected)):
+            return selected
+        for command_path in control_directory.glob("*.json"):
+            command_path.unlink(missing_ok=True)  # meant for the view that ended
+        atomic_json(status_path, {"status": "error", "task": task, "error": error})
+        waited_until = time.time() + pause
+        pause = 5.0 if time.time() - started > 300 else min(60.0, pause * 2)
+        while time.time() < waited_until and not stopping:
+            notify_service("READY=1\nWATCHDOG=1")
+            time.sleep(0.5)
+    return None
+
+
 signal.signal(signal.SIGTERM, stop_worker)
 signal.signal(signal.SIGINT, stop_worker)
 atomic_json(status_path, {"status": "starting", "task": task_mode})
@@ -249,6 +320,16 @@ default_torch_threads = torch.get_num_threads()
 loop_baseline_names = set(globals()) | {"loop_baseline_names", "next_task", "stale_path"}
 try:
     while not stopping:
+        if task_catalog.runtime(task_catalog.get(task_mode)):
+            next_task = run_other_runtime(task_mode)
+            if next_task is None:
+                break
+            task_mode = next_task
+            for stale_path in (frame_path, vision_frame_path, metadata_path):
+                stale_path.unlink(missing_ok=True)
+            atomic_json(status_path, {"status": "switching", "task": task_mode})
+            checkpoint_path, checkpoint_id = read_policy_selection()
+            continue
         started_at = time.monotonic()
         if task_mode in {"cell_lab", "cell_lab_incubator"}:
             torch.set_num_threads(1)
@@ -1200,12 +1281,7 @@ try:
             blas_limiter = None
         task_mode = next_task
         simulation_paused = False
-        try:
-            policy_selection = json.loads(policy_selection_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            policy_selection = {}
-        checkpoint_path = Path(policy_selection.get("path", "")) if policy_selection.get("path") else None
-        checkpoint_id = policy_selection.get("id") if checkpoint_path and checkpoint_path.is_file() else None
+        checkpoint_path, checkpoint_id = read_policy_selection()
 except BaseException:
     # SimulationApp.close() ends the interpreter before Python would print this.
     import traceback

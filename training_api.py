@@ -192,6 +192,8 @@ def _clean_user(name: str) -> str:
 def _training_inputs(user: str, isaac_task: str, resume_checkpoint: Optional[str], demo_ids: List[str]):
     """The checkpoint and demonstrations a training starts from, checked: (checkpoint path, demo ids, demo paths)."""
     demo_paths = [_demonstration_path(demo_id, user, isaac_task) for demo_id in demo_ids]
+    if demo_ids and task_catalog.runtime(task_catalog.get(isaac_task)):
+        raise HTTPException(status_code=422, detail="Learning from demonstrations is not built for the cloth tasks yet. Recording and replaying them works; start the training without demonstrations.")
     if not resume_checkpoint:
         return None, demo_ids, demo_paths
     resume_path = _checkpoint_path(resume_checkpoint)
@@ -670,7 +672,10 @@ def select_isaac_task(request: SelectIsaacTaskRequest, background_tasks: Backgro
     elif request.task == "rack_insert" and _read_json(ROOT / "assets" / "rack_insertion_reference.json", {}).get("physics_verified"):
         _write_json(ISAAC_POLICY_SELECTION, {"id": "reference/rack-insertion", "path": str(ROOT / "assets" / "rack_insertion_reference.json"), "isaac_task": request.task})
     else:
-        _write_json(ISAAC_POLICY_SELECTION, {"id": None, "path": None, "isaac_task": request.task})
+        default = str((task_catalog.get(request.task) or {}).get("default_checkpoint") or "")
+        path = RUNS_DIRECTORY / default.partition("/")[0] / "checkpoints" / default.partition("/")[2]
+        found = bool(CHECKPOINT_ID_PATTERN.fullmatch(default)) and path.is_file()
+        _write_json(ISAAC_POLICY_SELECTION, {"id": default if found else None, "path": str(path) if found else None, "isaac_task": request.task})
     _write_json(ISAAC_TASK_SELECTION, {"task": request.task, "selected_at": time.time()})
     worker_status = _read_json(ISAAC_STATUS_PATH, {}).get("status")
     if worker_status in {"ready", "switching_policy"} and _isaac_worker_active():
@@ -680,7 +685,7 @@ def select_isaac_task(request: SelectIsaacTaskRequest, background_tasks: Backgro
         _publish_isaac_command({"type": "task_switch", "task": request.task})
         background_tasks.add_task(_ensure_isaac_task_switch, request.task)
         return {"task": request.task, "status": "switching", "restarting": False,
-                "estimated_seconds": IN_PROCESS_SWITCH_SECONDS.get(request.task, 6)}
+                "estimated_seconds": IN_PROCESS_SWITCH_SECONDS.get(request.task) or (task_catalog.get(request.task) or {}).get("seconds", 6)}
     _write_json(ISAAC_STATUS_PATH, {"status": "restarting", "task": request.task})
     background_tasks.add_task(_restart_isaac_runtime)
     return {"task": request.task, "status": "restarting", "restarting": True, "estimated_seconds": 45}
@@ -699,6 +704,8 @@ def _isaac_worker_active() -> bool:
 
 def _ensure_isaac_task_switch(task: str, timeout: float = 120.0) -> None:
     """Fall back to the cold restart if the warm switch does not finish."""
+    if task_catalog.runtime(task_catalog.get(task)):
+        timeout = 900.0  # Isaac Lab 3 compiles the cloth physics once, which takes minutes; its worker restarts by itself
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         time.sleep(1.0)
@@ -724,12 +731,14 @@ def _run_isaac_desktop(task: str) -> None:
         environment.setdefault("XAUTHORITY", "/run/user/1000/gdm/Xauthority")
         environment.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
         with log_path.open("ab", buffering=0) as log_file:
+            installation = task_catalog.runtime(task_catalog.get(task))
             process = subprocess.Popen([
-                str(ISAACLAB_PYTHON), str(ISAAC_WEB_WORKER),
-                "--device", "cuda:0", "--desktop", "--task-mode", task,
+                *([str(installation["python"]), str(installation["live_worker"])] if installation
+                  else [str(ISAACLAB_PYTHON), str(ISAAC_WEB_WORKER), "--device", "cuda:0"]),
+                "--desktop", "--task-mode", task,
                 "--selection-directory", str(ISAAC_OUTPUT_DIRECTORY),
                 "--output-directory", str(ISAAC_DESKTOP_DIRECTORY),
-            ], cwd="/home/paul/IsaacLab", env=environment, stdin=subprocess.DEVNULL,
+            ], cwd=str(installation["root"]) if installation else "/home/paul/IsaacLab", env=environment, stdin=subprocess.DEVNULL,
                stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
         _write_json(ISAAC_DESKTOP_STATUS, {"status": "running", "pid": process.pid, "task": task})
         return_code = process.wait()
@@ -888,7 +897,7 @@ def select_checkpoint(request: SelectCheckpointRequest, background_tasks: Backgr
     # trained actor. Restarting Isaac Sim here needlessly competes with an
     # active trainer for several gigabytes of GPU memory.
     hot_swap = bool(
-        payload["id"]
+        (payload["id"] or task_catalog.runtime(task_catalog.get(current_task)))
         and current_status.get("status") == "ready"
     )
     if hot_swap:

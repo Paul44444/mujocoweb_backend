@@ -276,6 +276,9 @@ def child_environment() -> dict:
     environment.update({
         "ISAACLAB_ROOT": ISAACLAB_ROOT,
         "ISAACLAB_PYTHON": ISAACLAB_PYTHON,
+        # Cloth tasks need Isaac Lab 3; the training worker installs it when the first one starts.
+        "ISAACLAB3_ROOT": str(JOB / "isaaclab3"),
+        "ISAACLAB3_INSTALL": "1",
         "ACCEPT_EULA": "Y",
         "PRIVACY_CONSENT": "Y",
         "OMNI_KIT_ACCEPT_EULA": "YES",

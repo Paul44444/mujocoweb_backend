@@ -61,6 +61,10 @@ ISAAC_ENTRIES: Dict[str, List[str]] = {
     "cell_lab_incubator": ["isaac-web:isaac_cell_lab_incubator_task.py", "isaac-web:isaac_cell_lab_incubator_controller.py",
                            "isaac-web:test_cell_lab_incubator.py"],
 }
+CLOTH = "isaac3-lift-task:config/franka_soft"
+ISAAC_ENTRIES["cloth_lift"] = ["isaac-web:tasks/cloth_lift.json", f"{CLOTH}/franka_cloth_env_cfg.py", f"{CLOTH}/franka_soft_env_cfg.py",
+                               f"{CLOTH}/agents/rsl_rl_ppo_cfg.py"]
+ISAAC3_ENGINE = ["isaac-web:isaac3_web_worker.py", "isaac-web:isaac3_train.py", "isaac-web:isaac_training_worker.py"]
 ISAAC_ENGINE = ["isaac-web:isaac_web_worker.py", "isaac-web:isaac_training_worker.py",
                 "isaac-franka-robot:franka.py"]
 
@@ -128,7 +132,7 @@ def task_files(engine: str, task: str, roots: Dict[str, Path]) -> dict:
     if engine == "isaaclab":
         stamp = tuple(p.stat().st_mtime for p in sorted([*ROOT.glob("isaac_*.py"), *ROOT.glob("tasks/*.json")]))
         closure = _isaac_closure(stamp)
-        engine_files = ISAAC_ENGINE
+        engine_files = ISAAC3_ENGINE if task_catalog.runtime(task_catalog.get(task)) else ISAAC_ENGINE
     elif engine == "mujoco":
         closure = {name: list(entries) + MUJOCO_SHARED for name, entries in MUJOCO_ENTRIES.items()}
         engine_files = MUJOCO_ENGINE

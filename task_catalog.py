@@ -23,6 +23,8 @@ Description fields (all optional except ``play_env``):
   camera                   {"target": [x, y, z], "orbit": [azimuth, elevation, distance]}
   live_device              "cpu": physics of the live simulation on the CPU (one robot, many solver steps)
   files                    further files or folders the task needs (relative paths)
+  runtime                  "isaaclab3" for tasks that need Isaac Lab 3 (cloth); default is the first installation
+  default_checkpoint       run/model of the policy that plays when the task is opened, if it is on this PC
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -106,6 +109,15 @@ def catalog() -> Dict[str, dict]:
         entry.setdefault("iterations", 300)
         entry.setdefault("envs", 256)
     return dict(sorted(tasks.items(), key=lambda item: (item[1].get("order", 1000), item[0])))
+
+
+def runtime(entry: Optional[dict]) -> Optional[dict]:
+    """Installation a task needs besides the usual one, else None: its folder and its Python."""
+    if not entry or entry.get("runtime") != "isaaclab3":
+        return None
+    root = Path(os.environ.get("ISAACLAB3_ROOT", "/home/paul/IsaacLab31"))
+    return {"root": root, "python": Path(os.environ.get("ISAACLAB3_PYTHON", str(root / ".venv" / "bin" / "python"))),
+            "live_worker": ROOT / "isaac3_web_worker.py"}
 
 
 def get(task: str) -> Optional[dict]:

@@ -1,0 +1,33 @@
+{
+  "order": 75,
+  "title": "Lift a cloth",
+  "name": "Franka \u00b7 lift a cloth",
+  "detail": "Grasp a hanging cloth and carry it to the goal",
+  "row": "Franka \u00b7 Cloth",
+  "row_detail": "Soft textile physics with Isaac Lab 3.",
+  "tags": [
+    "Cloth physics",
+    "PPO"
+  ],
+  "seconds": 25,
+  "runtime": "isaaclab3",
+  "play_env": "Isaac-Lift-Cloth-Franka",
+  "train_env": "Isaac-Lift-Cloth-Franka",
+  "experiment": "lift_cloth",
+  "trainer": "isaac3_train.py",
+  "iterations": 3000,
+  "envs": 2048,
+  "camera": {
+    "target": [
+      0.42,
+      0.0,
+      0.2
+    ],
+    "orbit": [
+      -40,
+      22,
+      1.45
+    ]
+  },
+  "default_checkpoint": "nvidia-lift-cloth/model_4500.pt"
+}

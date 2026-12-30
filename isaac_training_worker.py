@@ -84,7 +84,7 @@ def number(line: str, label: str) -> float | None:
 
 
 def main() -> None:
-    global child
+    global child, ISAACLAB_ROOT, ISAACLAB_PYTHON
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-directory", required=True)
     parser.add_argument("--iterations", type=int, required=True)
@@ -102,6 +102,11 @@ def main() -> None:
     task = entry["train_env"]
     experiment = entry["experiment"]
     trainer = entry.get("trainer", "isaac_task_train.py")
+    installation = task_catalog.runtime(entry)
+    if installation:
+        if args.demo_path:
+            parser.error("Learning from demonstrations is not available for this task yet")
+        ISAACLAB_ROOT, ISAACLAB_PYTHON = installation["root"], installation["python"]
     train_script = DEMO_TRAIN_SCRIPT if args.demo_path else TRAIN_SCRIPT if trainer == "official" else ROOT / trainer
 
     run_directory = Path(args.run_directory).resolve()
@@ -178,6 +183,12 @@ def main() -> None:
         })
 
     try:
+        if installation and not ISAACLAB_PYTHON.is_file() and os.environ.get("ISAACLAB3_INSTALL") == "1":
+            # A rented GPU brings only Isaac Sim; tasks for Isaac Lab 3 fetch it once per machine.
+            child = subprocess.Popen([sys.executable, "-u", str(ROOT / "isaac3_install.py"), str(ISAACLAB_ROOT)],
+                                     stdin=subprocess.DEVNULL, start_new_session=False)
+            if child.wait() and not stopping:
+                raise RuntimeError("Isaac Lab 3 could not be installed on this GPU; the log says why")
         if not ISAACLAB_PYTHON.is_file():
             raise FileNotFoundError(f"Isaac Lab Python not found: {ISAACLAB_PYTHON}")
         if not train_script.is_file():
@@ -190,9 +201,11 @@ def main() -> None:
             "--seed", str(args.seed),
             "--experiment_name", experiment,
             "--run_name", run_name,
-            "--headless",
+            *([] if installation else ["--headless"]),
         ]
-        if args.resume_checkpoint:
+        if args.resume_checkpoint and installation:
+            command.extend(["--checkpoint", str(Path(args.resume_checkpoint).resolve())])
+        elif args.resume_checkpoint:
             resume_checkpoint = Path(args.resume_checkpoint).resolve()
             if not resume_checkpoint.is_file():
                 raise FileNotFoundError(f"Resume checkpoint not found: {resume_checkpoint}")
@@ -277,19 +290,23 @@ def main() -> None:
                 if first_raw_iteration is None:
                     first_raw_iteration = raw_iteration
                 current = {"iteration": raw_iteration - first_raw_iteration + 1}
-            fps_match = re.search(r"Computation:\s*(\d+)\s+steps/s", line)
+            fps_match = re.search(r"(?:Computation|Steps per second):\s*(\d+)", line)
             if fps_match:
                 current["fps"] = int(fps_match.group(1))
             for label in ("Mean reward", "Mean value_function loss", "Mean value loss", "value_function"):
                 value = number(line, label)
                 if value is not None:
                     current["reward_mean" if label == "Mean reward" else "loss"] = value
-            success = number(line, "Episode_Reward/lifting")
+            success = number(line, "Metrics/success_rate") if installation else number(line, "Episode_Reward/lifting")
             if success is not None:
                 current["success_rate"] = success
             elapsed = number(line, "Iteration time")
             if elapsed is not None:
                 current["seconds"] = elapsed
+            if line.startswith("Total steps:"):
+                current["samples"] = int(number(line, "Total steps") or 0)
+            if line.startswith("ETA:") and installation:  # last line of an iteration
+                publish_current()
             if line.startswith("Total timesteps:"):
                 value = number(line, "Total timesteps")
                 if value is not None:

@@ -22,16 +22,33 @@ def save_on_request(runner) -> None:
         return
     REQUEST.unlink()
     name = f"model_{runner.current_learning_iteration}.pt"
-    temporary = os.path.join(runner.log_dir, f"requested_{name}")
+    log_dir = getattr(runner, "log_dir", None) or runner.logger.log_dir
+    temporary = os.path.join(log_dir, f"requested_{name}")
     try:
         runner.save(temporary)
-        os.replace(temporary, os.path.join(runner.log_dir, name))
+        os.replace(temporary, os.path.join(log_dir, name))
         print(f"[checkpoint] saved {name}", flush=True)
     except Exception as error:  # noqa: BLE001 - never end a training because of an extra checkpoint
         print(f"[checkpoint] could not save {name}: {type(error).__name__}: {error}", flush=True)
 
 
 def install(module) -> None:
+    if not hasattr(module.OnPolicyRunner, "log"):  # RSL-RL 6: a separate logger writes the iteration
+        create = module.OnPolicyRunner.__init__
+
+        def __init__(self, *args, **kwargs):
+            create(self, *args, **kwargs)
+            write = self.logger.log
+
+            def log(*log_args, **log_kwargs):
+                result = write(*log_args, **log_kwargs)
+                save_on_request(self)
+                return result
+
+            self.logger.log = log
+
+        module.OnPolicyRunner.__init__ = __init__
+        return
     original = module.OnPolicyRunner.log  # called once at the end of every iteration
 
     def log(self, *args, **kwargs):
